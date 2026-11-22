@@ -96,6 +96,18 @@ pub fn list<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &m
      Ok(v)
 }
 
+pub fn replace_in_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll, name: &str, id: u32) -> FsResult<()> {
+    let (_, pos) = find_entry(device, superblock, inode, pool, name)?;
+
+    let mut buff = pool.take()?;
+    encode_entry(&mut buff[..ENTRY_SIZE], id, name)?;
+
+    let written = write_file(device, pool, superblock, inode, pos, &buff[..ENTRY_SIZE])?;
+    if written != ENTRY_SIZE as u64 {
+        return Err(FsError::CORRUPT);
+    }
+    Ok(())
+}
 
 
 #[cfg(test)]
