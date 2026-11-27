@@ -10,6 +10,9 @@ pub trait RawDevice {
     fn write(&mut self, n:u32,buff:&BLOCK)-> FsResult<()>;
     fn sync(&mut self) -> FsResult<()>;
     fn total_blocks(&self) -> u32;
+    fn write_data(&mut self, n: u32, buff: &BLOCK) -> FsResult<()> {
+        self.write(n, buff)
+    }
 }
 
 pub struct FileDevice{

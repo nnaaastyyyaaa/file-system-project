@@ -4,7 +4,7 @@ pub const MAGIC: u32 = 0x5253_4653;
 pub const ROOT_INODE: u32 = 1;
 
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Copy)]
 pub struct Superblock {
     pub total_blocks: u32,
     pub total_inodes: u32,

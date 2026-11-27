@@ -304,7 +304,7 @@ mod tests {
         fs.mkdir("b", 0o755).unwrap();
         fs.mkdir("a/c", 0o755).unwrap();
         fs.create_file("a/c/f", 0o644).unwrap();
-        fs.move_file("b/c", "a/c").unwrap(); // (new_path, old_path)
+        fs.move_file("a/c", "b/c").unwrap(); 
         assert_clean(&mut fs);
     }
 

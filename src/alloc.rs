@@ -70,7 +70,7 @@ pub fn alloc_block<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPooll
     
     let mut zeroed = pool.take()?;
     zeroed.fill(0);
-    device.write(shift as u32, &zeroed)?;
+    device.write_data(shift as u32, &zeroed)?;
     drop(zeroed);
 
     let mut buff = pool.take()?;

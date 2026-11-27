@@ -17,6 +17,9 @@ pub enum FsError{
     ENAMETOOLONG,
     FAULTYCRASH,
     CORRUPT,
+    TXFULL,
+    TXACTIVE,
+    NOTX, 
     Io(io::ErrorKind),
 }
 

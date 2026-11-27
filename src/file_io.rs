@@ -1,6 +1,5 @@
 use std::cmp::{min, max};
-use crate::{error::{FsError, FsResult}, indirection::{MAX_BLOCKS, free_blocks_from, resolve_block}, inode::{Inode, now_ms}, inode_table, mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::Superblock};
-
+use crate::{error::{FsError, FsResult}, indirection::{MAX_BLOCKS, free_blocks_from, resolve_block}, inode::{Inode, Type, now_ms}, inode_table, mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::Superblock};
 const MAX_FILE_SIZE: u64 = MAX_BLOCKS as u64 * BLOCK_SIZE as u64;
 
 fn count_shift_bytes_to_read(offset: u64, n:u64, bytes_left:&mut usize, available: usize) -> (usize, usize){
@@ -56,18 +55,22 @@ pub fn read_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &
     Ok(bytes_read as u64)
 }
 
-fn write_chunk<D: RawDevice>(pool: &BufferPooll, device: &mut D, block: u32, shift: usize, chunk:&[u8] ) -> FsResult<()> {
-        let mut buffer = pool.take()?;
-        device.read(block, &mut buffer)?;
-        buffer[shift..shift + chunk.len()].copy_from_slice(chunk);
+fn write_chunk<D: RawDevice>(pool: &BufferPooll, device: &mut D, block: u32, shift: usize, chunk: &[u8], journaled: bool) -> FsResult<()> {
+    let mut buffer = pool.take()?;
+    device.read(block, &mut buffer)?;
+    buffer[shift..shift + chunk.len()].copy_from_slice(chunk);
+    if journaled {
         device.write(block, &buffer)?;
-        Ok(())
+    } else {
+        device.write_data(block, &buffer)?;
+    }
+    Ok(())
 }
 
-pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, inode: &mut Inode, offset: u64, buff: &[u8]) -> FsResult<u64>{
+pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, inode: &mut Inode, offset: u64, buff: &[u8]) -> FsResult<u64> {
     let need_to_write = buff.len() as u64;
-    if need_to_write == 0 { 
-        return Ok(0) 
+    if need_to_write == 0 {
+        return Ok(0)
     }
 
     let end = offset.checked_add(need_to_write).ok_or(FsError::EFBIG)?;
@@ -75,31 +78,30 @@ pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: 
         return Err(FsError::EFBIG);
     }
 
-    let blocks_need_to_write = (offset + need_to_write - 1) / BLOCK_SIZE as u64 - offset/BLOCK_SIZE as u64 + 1;
+    // Дані звичайних файлів не журналюються, директорії та symlink так
+    let journaled = inode.inode_type != Type::File;
+
+    let blocks_need_to_write = (offset + need_to_write - 1) / BLOCK_SIZE as u64 - offset / BLOCK_SIZE as u64 + 1;
     let first_block = offset / BLOCK_SIZE as u64;
 
     let mut bytes_left: usize = need_to_write as usize;
-    let mut bytes_written:usize = 0;
-     let mut error: Option<FsError> = None;
-    
-    for n in first_block..first_block + blocks_need_to_write {
+    let mut bytes_written: usize = 0;
+    let mut error: Option<FsError> = None;
 
+    for n in first_block..first_block + blocks_need_to_write {
         let block;
-        match resolve_block(device, pool, superblock, inode, true, n as u32){
-            Ok(b) => {
-                block = b;
-            },
+        match resolve_block(device, pool, superblock, inode, true, n as u32) {
+            Ok(b) => { block = b; },
             Err(e) => {
                 error = Some(e);
                 break;
             }
         };
 
-        let (bytes_to_write, shift) = count_shift_bytes_to_read( offset, n, &mut bytes_left, need_to_write as usize);
-
+        let (bytes_to_write, shift) = count_shift_bytes_to_read(offset, n, &mut bytes_left, need_to_write as usize);
         let chunk = &buff[bytes_written..bytes_written + bytes_to_write];
 
-        if let Err(e) = write_chunk(pool, device, block, shift, chunk) {
+        if let Err(e) = write_chunk(pool, device, block, shift, chunk, journaled) {
             error = Some(e);
             break;
         }
@@ -121,9 +123,9 @@ pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: 
     }
 }
 
-pub fn truncate_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, inode: &mut Inode, new_size: u64) -> FsResult<()>{
+pub fn truncate_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, inode: &mut Inode, new_size: u64) -> FsResult<()> {
     if new_size > MAX_FILE_SIZE {
-        return  Err(FsError::EFBIG);
+        return Err(FsError::EFBIG);
     }
 
     if new_size == inode.size {
@@ -131,9 +133,9 @@ pub fn truncate_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superbloc
     }
 
     if new_size < inode.size {
-        let block_to_be_zeroed= new_size.div_ceil(BLOCK_SIZE as u64) as u32;
+        let block_to_be_zeroed = new_size.div_ceil(BLOCK_SIZE as u64) as u32;
         let tail_offset = new_size as usize % BLOCK_SIZE;
-        
+
         if tail_offset != 0 {
             let tail_block = (new_size / BLOCK_SIZE as u64) as u32;
             let block = resolve_block(device, pool, superblock, inode, false, tail_block)?;
@@ -142,7 +144,11 @@ pub fn truncate_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superbloc
                 let mut buff = pool.take()?;
                 device.read(block, &mut buff)?;
                 buff[tail_offset..].fill(0);
-                device.write(block, &buff)?;
+                if inode.inode_type == Type::File {
+                    device.write_data(block, &buff)?;
+                } else {
+                    device.write(block, &buff)?;
+                }
             }
         }
         free_blocks_from(device, pool, superblock, inode, block_to_be_zeroed)?;
