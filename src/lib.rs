@@ -17,3 +17,5 @@ pub mod directory;
 pub mod fs;
 pub mod path;
 pub mod perm;
+pub mod file_system_check;
+pub mod journal;

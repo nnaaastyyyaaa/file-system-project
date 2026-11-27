@@ -4,7 +4,7 @@ use crate::{error::{FsError, FsResult}, raw_device::{BLOCK, BLOCK_SIZE}};
 
 pub const POOLL_BUFFERS: usize = 8;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct BufferPooll {
    pub  free: RefCell<Vec<Box<BLOCK>>>,
    pub  allocated: usize,

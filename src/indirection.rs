@@ -1,6 +1,6 @@
 use crate::{alloc::{alloc_block, free_block}, codec::{get_u32, put_u32}, error::{FsError, FsResult}, inode::Inode, mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::Superblock};
 
-const POINTERS_PER_BLOCK: u32 = BLOCK_SIZE as u32 / 4;
+pub const POINTERS_PER_BLOCK: u32 = BLOCK_SIZE as u32 / 4;
 const SINGLE_INDIRECT_END: u32 = 12 + POINTERS_PER_BLOCK;
 pub const MAX_BLOCKS: u32 = 12 + 1024 + 1024 * 1024;
 
