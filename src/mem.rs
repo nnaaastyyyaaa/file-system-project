@@ -1,37 +1,50 @@
-use std::{cell::RefCell, ops::{Deref, DerefMut}};
+use std::{cell::{Cell, RefCell}, ops::{Deref, DerefMut}};
 
 use crate::{error::{FsError, FsResult}, raw_device::{BLOCK, BLOCK_SIZE}};
 
 pub const POOLL_BUFFERS: usize = 8;
+pub const TX_BUFFERS: usize = 16;
+pub const SUPERBLOCK_BUDGET: usize = BLOCK_SIZE;
+pub const MEMORY_BUDGET: usize = SUPERBLOCK_BUDGET + (POOLL_BUFFERS + TX_BUFFERS) * BLOCK_SIZE;
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct BufferPooll {
-   pub  free: RefCell<Vec<Box<BLOCK>>>,
-   pub  allocated: usize,
+    pub free: RefCell<Vec<Box<BLOCK>>>,
+    tx_reserved: Cell<usize>, 
+    peak: Cell<usize>,  
 }
 
 #[derive(Debug, PartialEq)]
 pub struct PoolledBuff<'a>{
     pool: &'a BufferPooll,
     buff: Option<Box<BLOCK>>
-
 }
 
 impl BufferPooll {
     pub fn new() -> Self {
         let mut vector = Vec::with_capacity(POOLL_BUFFERS);
-        let buff = [0u8;  BLOCK_SIZE];
-
-        for _ in 0..8{
-            vector.push(Box::new(buff))
+        for _ in 0..POOLL_BUFFERS {
+            vector.push(Box::new([0u8; BLOCK_SIZE]));
         }
-
-        Self { free: RefCell::new(vector), allocated: POOLL_BUFFERS * BLOCK_SIZE }
+        Self { free: RefCell::new(vector), tx_reserved: Cell::new(0), peak: Cell::new(0) }
     }
 
     pub fn take(&self) -> FsResult<PoolledBuff<'_>> {
         let block = self.free.borrow_mut().pop().ok_or(FsError::ENOMEM)?;
-        Ok( PoolledBuff { pool: self, buff: Some(block) })
+        let used = self.in_use();
+        if used > self.peak.get() {
+            self.peak.set(used);
+        }
+        Ok(PoolledBuff { pool: self, buff: Some(block) })
+    }
+
+    pub fn take_tx_images(&self) -> FsResult<Vec<Box<BLOCK>>> {
+        if self.tx_reserved.get() != 0 {
+            return Err(FsError::ENOMEM);
+        }
+        let images = (0..TX_BUFFERS).map(|_| Box::new([0u8; BLOCK_SIZE])).collect();
+        self.tx_reserved.set(TX_BUFFERS);
+        Ok(images)
     }
 
     pub fn available(&self) -> usize {
@@ -42,8 +55,20 @@ impl BufferPooll {
         POOLL_BUFFERS - self.available()
     }
 
+    pub fn peak_in_use(&self) -> usize {
+        self.peak.get()
+    }
+
+    pub fn reset_peak(&self) {
+        self.peak.set(0);
+    }
+
     pub fn allocated_bytes(&self) -> usize {
-        self.allocated
+        SUPERBLOCK_BUDGET + (POOLL_BUFFERS + self.tx_reserved.get()) * BLOCK_SIZE
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        SUPERBLOCK_BUDGET + (self.peak.get() + self.tx_reserved.get()) * BLOCK_SIZE
     }
 }
 
@@ -78,7 +103,7 @@ impl Drop for PoolledBuff<'_> {
 
 #[cfg(test)]
 mod tests{
-    use crate::{error::FsError, mem::{BufferPooll, POOLL_BUFFERS, PoolledBuff}};
+    use super::*;
 
     #[test]
     fn pull_return_only_eight_buffers(){
@@ -113,6 +138,34 @@ mod tests{
 
         let all: Vec<PoolledBuff<'_>> = (0..POOLL_BUFFERS).map(|_| pull.take().unwrap()).collect();
         assert!(all.iter().all(|b| b.iter().all(|&x| x == 0)))
+    }
 
+    #[test]
+    fn peak_tracks_max_simultaneous_buffers() {
+        let pool = BufferPooll::default();
+        {
+            let _a = pool.take().unwrap();
+            let _b = pool.take().unwrap();
+            let _c = pool.take().unwrap();
+        }
+        let _d = pool.take().unwrap();
+        assert_eq!(pool.peak_in_use(), 3);
+        pool.reset_peak();
+        assert_eq!(pool.peak_in_use(), 0);
+    }
+
+    #[test]
+    fn tx_images_are_given_once_and_counted() {
+        let pool = BufferPooll::default();
+        assert_eq!(pool.allocated_bytes(), SUPERBLOCK_BUDGET + POOLL_BUFFERS * 4096);
+        let images = pool.take_tx_images().unwrap();
+        assert_eq!(images.len(), 16);
+        assert_eq!(pool.allocated_bytes(), MEMORY_BUDGET);
+        assert_eq!(pool.take_tx_images(), Err(FsError::ENOMEM));
+    }
+
+    #[test]
+    fn budget_is_100_kib() {
+        assert_eq!(MEMORY_BUDGET, 100 * 1024);
     }
 }

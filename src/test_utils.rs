@@ -1,6 +1,6 @@
 use std::{env::temp_dir, path::PathBuf, process::id};
 
-use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, FsResult}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, mem::BufferPooll, mkfs::mkfs, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, FsResult}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, journal::{fnv_init, fnv_update}, mem::BufferPooll, mkfs::mkfs, perm::R, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 pub const MIB: u64 = 1024 * 1024;
 
 pub fn new_pool() -> BufferPooll {
@@ -10,24 +10,44 @@ pub fn new_pool() -> BufferPooll {
 pub struct FaultyDevice<D: RawDevice> {
     pub inner: D,
     pub ops_left: Option<usize>,
+    pub crashed: bool, 
+    pub writes_done: usize, 
 }
 
 impl<D: RawDevice> FaultyDevice<D> {
-    pub fn new(inner: D) -> Self { Self { inner, ops_left: None } }
-    fn tick(&mut self) -> FsResult<()> {
+    pub fn new(inner: D) -> Self {
+        Self { inner, ops_left: None, crashed: false, writes_done: 0 }
+    }
+
+    pub fn power_on(&mut self) {
+        self.ops_left = None;
+        self.crashed = false;
+    }
+
+    fn count_write(&mut self) -> FsResult<()> {
+        if self.crashed {
+            return Err(FsError::FAULTYCRASH);
+        }
         if let Some(n) = self.ops_left.as_mut() {
-            if *n == 0 { return Err(FsError::CORRUPT); }
+            if *n == 0 {
+                self.crashed = true;
+                return Err(FsError::FAULTYCRASH);
+            }
             *n -= 1;
         }
+        self.writes_done += 1;
         Ok(())
     }
 }
 
 impl<D: RawDevice> RawDevice for FaultyDevice<D> {
     fn read(&mut self, n: u32, b: &mut BLOCK) -> FsResult<()> { self.inner.read(n, b) }
-    fn write(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.tick()?; self.inner.write(n, b) }
-    fn write_data(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.tick()?; self.inner.write_data(n, b) }
-    fn sync(&mut self) -> FsResult<()> { self.tick()?; self.inner.sync() }
+    fn write(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.count_write()?; self.inner.write(n, b) }
+    fn write_data(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.count_write()?; self.inner.write_data(n, b) }
+    fn sync(&mut self) -> FsResult<()> {
+        if self.crashed { return Err(FsError::FAULTYCRASH); }
+        self.inner.sync()
+    }
     fn total_blocks(&self) -> u32 { self.inner.total_blocks() }
 }
 
@@ -124,7 +144,128 @@ pub fn inode(id: u32) -> Inode
         b
     }
 
-    pub fn assert_clean<D: RawDevice>(fs: &mut Fs<D>) -> FsResult<()> {
-     fsck(&mut fs.device, &mut fs.superblock, &fs.pool)?;
-     Ok(())
+    pub fn assert_clean<D: RawDevice>(fs: &mut Fs<D>) {
+        let problems = fsck(&mut fs.device, &mut fs.superblock, &fs.pool).unwrap();
+        assert!(problems.is_empty(), "{:?}", problems);
+        assert_eq!(fs.pool.in_use(), 0);
+    }
+
+    pub type CleanFs = Fs<FileDevice>;
+    pub type CrashFs = Fs<FaultyDevice<FileDevice>>;
+
+    pub fn snapshot<D: RawDevice>(fs: &mut Fs<D>) -> String {
+        fn walk<D: RawDevice>(fs: &mut Fs<D>, dir: &str, out: &mut String) {
+            let mut entries = fs.ls(dir).unwrap();
+            entries.retain(|(_, n)| n != "." && n != "..");
+            entries.sort_by(|a, b| a.1.cmp(&b.1));
+            for (_, name) in entries {
+                let path = if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") };
+                let st = fs.stat_file(&path).unwrap();
+                let mut sum = 0u64;
+                if st.inode_type == Type::File {
+                    let fd = fs.open(&path, R).unwrap();
+                    let mut data = vec![0u8; st.size as usize];
+                    assert_eq!(fs.read(fd, &mut data).unwrap(), st.size);
+                    fs.close(fd).unwrap();
+                    sum = fnv_update(fnv_init(), &data);
+                }
+                out.push_str(&format!(
+                    "{path} {:?} size={} nlink={} mode={:o} sum={sum:x}\n",
+                    st.inode_type, st.size, st.nlink, st.mode
+                ));
+                if st.inode_type == Type::Dir {
+                    walk(fs, &path, out);
+                }
+            }
+        }
+        let mut out = String::new();
+        walk(fs, "/", &mut out);
+        out.push_str(&format!("free_inodes={} free_blocks={}\n", fs.superblock.free_inodes, fs.superblock.free_blocks));
+        out
+    }
+
+    pub enum Expect<'a> {
+        Atomic,
+        Steps(&'a dyn Fn(&mut CleanFs) -> bool),
+    }
+
+    pub fn crash_sweep(
+        name: &str,
+        image_size: u64,
+        prepare: &dyn Fn(&mut CleanFs),
+        op: &dyn Fn(&mut CrashFs) -> FsResult<()>,
+        expect: Expect,
+        replay_crashes: usize,
+    ) -> usize {
+        let make = || -> FileDevice {
+            let dev = FileDevice::create(temp_image(name).to_str().unwrap(), image_size).unwrap();
+            let mut fs = Fs::format_fs(dev, new_pool(), None).unwrap();
+            prepare(&mut fs);
+            fs.unmount().unwrap()
+        };
+
+        let mut fs = Fs::mount(FaultyDevice::new(make()), new_pool()).unwrap();
+        let before = snapshot(&mut fs);
+        fs.device.inner.writes_done = 0;
+        op(&mut fs).expect("операція без збоїв має пройти");
+        let total = fs.device.inner.writes_done;
+        let after = snapshot(&mut fs);
+        assert_ne!(before, after, "операція нічого не змінила — перебір безглуздий");
+        assert!(total > 0 && total <= 2000, "total = {total}");
+        drop(fs);
+
+        let allowed = |st: &str, fs: &mut CleanFs| -> bool {
+            st == before || st == after || match &expect {
+                Expect::Steps(f) => f(fs),
+                Expect::Atomic => false,
+            }
+        };
+
+        for n in 0..=total {
+            let mut fs = Fs::mount(FaultyDevice::new(make()), new_pool()).unwrap();
+            fs.device.inner.writes_done = 0;
+            fs.device.inner.ops_left = Some(n);
+            let res = op(&mut fs);
+            let crashed = fs.device.inner.crashed;
+
+            let mut faulty = fs.device.inner;
+            faulty.power_on();
+
+            let crash_copy = temp_image(&format!("{name}_crash"));
+            if replay_crashes > 0 && crashed {
+                std::fs::copy(temp_image(name), &crash_copy).unwrap();
+            }
+
+            let mut fs2 = Fs::mount(faulty.inner, new_pool()).unwrap(); 
+            let state = snapshot(&mut fs2);
+            if !crashed {
+                assert!(res.is_ok(), "n={n}: збою не було, а операція повернула {res:?}");
+                assert_eq!(state, after, "n={n}");
+            } else {
+                assert!(allowed(&state, &mut fs2), "n={n}: недопустимий стан після збою:\n{state}");
+            }
+            assert_clean(&mut fs2);
+            
+            let mut fs3 = Fs::mount(fs2.device.inner, new_pool()).unwrap();
+            assert_eq!(snapshot(&mut fs3), state, "n={n}: повторний mount змінив стан");
+            assert_clean(&mut fs3);
+
+            if replay_crashes > 0 && crashed {
+                let scratch = temp_image(&format!("{name}_replay"));
+                for k in 0..replay_crashes {
+                    std::fs::copy(&crash_copy, &scratch).unwrap();
+                    let mut f = FaultyDevice::new(FileDevice::open(scratch.to_str().unwrap()).unwrap());
+                    f.ops_left = Some(k);
+                    let _ = Fs::mount(f, new_pool());                        // може впасти посеред replay
+                    let mut fs4 = Fs::mount(FileDevice::open(scratch.to_str().unwrap()).unwrap(), new_pool()).unwrap();
+                    let st = snapshot(&mut fs4);
+                    assert!(allowed(&st, &mut fs4), "n={n}, k={k}: недопустимий стан після збою в replay:\n{st}");
+                    assert_clean(&mut fs4);
+                }
+                let _ = std::fs::remove_file(&scratch);
+                let _ = std::fs::remove_file(&crash_copy);
+            }
+        }
+        let _ = std::fs::remove_file(temp_image(name));
+        total + 1
     }

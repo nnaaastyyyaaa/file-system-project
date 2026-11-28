@@ -1,20 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{
-    alloc::{alloc_inode, free_inode},
-    directory::{self, add_entry, lookup, remove_entry, replace_in_entry},
-    error::{FsError, FsResult},
-    file_io::{read_file, truncate_file, write_file},
-    inode::{Inode, Type, now_ms},
-    inode_table,
-    journal::Journal,
-    mem::BufferPooll,
-    mkfs::mkfs,
-    path::{resolve_full, resolve_parent},
-    perm::{CurrentUser, R, ROOT_USER, W, X, check_access},
-    raw_device::{BLOCK_SIZE, RawDevice},
-    superblock::{ROOT_INODE, Superblock},
-};
+use crate::{ alloc::{alloc_inode, free_inode}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, FsResult}, file_io::{read_file, truncate_file, write_file},inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPooll,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
 
 const MAX_OPEN_FILES: usize = 64;
 const TRUNC_CHUNK_BLOCKS: u64 = 64;
@@ -40,7 +26,7 @@ pub struct Fs<D: RawDevice> {
 impl<D: RawDevice> Fs<D> {
     pub fn format_fs(mut device: D, pool: BufferPooll, inode_count: Option<u32>) -> FsResult<Self> {
         let mut superblock = mkfs(&pool, &mut device, inode_count)?;
-        let mut journal = Journal::new(device, superblock.journal_start, superblock.journal_blocks)?;
+        let mut journal = Journal::new(device, superblock.journal_start, superblock.journal_blocks, &pool)?;
         superblock.clean_unmount = 0;
         {
             let mut buff = pool.take()?;
@@ -68,7 +54,7 @@ impl<D: RawDevice> Fs<D> {
             superblock
         };
 
-        let mut journal = Journal::new(device, raw_superblock.journal_start, raw_superblock.journal_blocks)?;
+        let mut journal = Journal::new(device, raw_superblock.journal_start, raw_superblock.journal_blocks, &pool)?;
 
         if raw_superblock.clean_unmount == 0 {
             journal.replay(&pool)?;
@@ -122,26 +108,38 @@ impl<D: RawDevice> Fs<D> {
         Ok(self.device.inner)
     }
 
-    fn transaction<T, F>(&mut self, body: F) -> FsResult<T>
-    where F: FnOnce(&mut Self) -> FsResult<T>,
+    fn transaction_steps<T, F>(&mut self, body: F) -> FsResult<T>
+    where F: FnOnce(&mut Self, &mut Superblock) -> FsResult<T>,
     {
-        let sb_backup = self.superblock.clone();
+        let mut checkpoint = self.superblock;
         self.device.begin()?;
 
-        match body(self) {
+        match body(self, &mut checkpoint) {
             Ok(value) => match self.device.commit(&self.pool) {
                 Ok(()) => Ok(value),
                 Err(e) => {
-                    self.superblock = sb_backup;
+                    self.superblock = checkpoint;
                     Err(e)
                 }
             },
             Err(e) => {
                 let _ = self.device.abort();
-                self.superblock = sb_backup;
+                self.superblock = checkpoint;
                 Err(e)
             }
         }
+    }
+
+    fn transaction<T, F>(&mut self, body: F) -> FsResult<T>
+    where F: FnOnce(&mut Self) -> FsResult<T>,
+    {
+        self.transaction_steps(|fs, _| body(fs))
+    }
+
+    fn safe_point(&mut self, checkpoint: &mut Superblock) -> FsResult<()> {
+        self.device.safe_point(&self.pool)?;
+        *checkpoint = self.superblock;
+        Ok(())
     }
 
     fn release_inode(&mut self, id: u32) -> FsResult<()> {
@@ -150,28 +148,29 @@ impl<D: RawDevice> Fs<D> {
     }
 
     fn shrink_to(&mut self, id: u32, target: u64) -> FsResult<()> {
-        loop {
-            let finished = self.transaction(|fs| {
+        self.transaction_steps(|fs, cp| {
+            loop {
                 let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
                 let cur = inode.size;
 
-                if cur <= target {
-                    if cur < target {
-                        truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, target)?;
-                    }
-                    return Ok(true);
+                if cur < target {
+                    return truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, target);
+                }
+                if cur == target {
+                    return Ok(());
                 }
 
                 let bs = BLOCK_SIZE as u64;
                 let aligned = cur - cur % bs;
                 let next = aligned.saturating_sub(TRUNC_CHUNK_BLOCKS * bs).max(target);
                 truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, next)?;
-                Ok(next == target)
-            })?;
-            if finished {
-                return Ok(());
+
+                if next == target {
+                    return Ok(());
+                }
+                fs.safe_point(cp)?;
             }
-        }
+        })
     }
 
     fn maybe_free(&mut self, id: u32) -> FsResult<()> {
@@ -632,7 +631,7 @@ impl<D: RawDevice> Fs<D> {
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::{directory::{list, lookup}, dirent::ENTRY_SIZE, error::FsError, file_system_check::fsck, inode::Type, inode_table, journal::{Journal, MAX_TX_BLOCKS, commit_block, image_block}, mem::BufferPooll, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}, test_utils::{FaultyDevice, MIB, filled, full_image, mk_node_tree, read_raw, temp_image}};
+    use crate::{directory::{list, lookup}, dirent::ENTRY_SIZE, error::FsError, file_system_check::fsck, inode::Type, inode_table, journal::{Journal, MAX_TX_BLOCKS, commit_block, image_block}, mem::{BufferPooll, MEMORY_BUDGET, POOLL_BUFFERS}, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}, test_utils::{FaultyDevice, MIB, filled, full_image, mk_node_tree, read_raw, temp_image}};
 
     const USER: CurrentUser = CurrentUser { uid: 1000, gid: 1000 };
     const OTHER: CurrentUser = CurrentUser { uid: 2000, gid: 2000 };
@@ -685,7 +684,7 @@ mod tests{
         let target = sb.data_table_start + 3;
 
         let pool = BufferPooll::new();
-        let mut j = Journal::new(dev, sb.journal_start, sb.journal_blocks).unwrap();
+        let mut j = Journal::new(dev, sb.journal_start, sb.journal_blocks, &pool).unwrap();
         j.begin().unwrap();
         j.write(target, &[0xABu8; BLOCK_SIZE]).unwrap();
         j.write_log(&pool).unwrap();
@@ -1724,7 +1723,7 @@ mod tests{
         fs.write(fd, b"hi").unwrap();
         fs.seek(fd, 0).unwrap();
 
-        fs.set_user(USER); // не власник, а mode 0o600
+        fs.set_user(USER); 
         let mut buf = [0u8; 2];
         assert_eq!(fs.read(fd, &mut buf), Ok(2));
         assert_eq!(&buf, b"hi");
@@ -1733,7 +1732,7 @@ mod tests{
 
     #[test]
     fn big_write_does_not_overflow_journal(){
-        // дані файлу не журналюються, тому 100 блоків не мають давати TXFULL
+      
         let mut fs = setup("big_write_does_not_overflow_journal");
 
         fs.create_file("a", 0o644).unwrap();
@@ -2046,7 +2045,7 @@ mod tests{
 
         fs.symlink("b", "a").unwrap();
         fs.symlink("a", "b").unwrap();
-        fs.symlink("/nowhere", "dangling").unwrap(); // ціль не перевіряється при створенні
+        fs.symlink("/nowhere", "dangling").unwrap();
 
         assert_eq!(fs.open("a", R), Err(FsError::ELOOP));
         assert_eq!(fs.open("dangling", R), Err(FsError::ENOENT));
@@ -2404,7 +2403,6 @@ mod tests{
 
     #[test]
     fn rmdir_without_read_on_target_works(){
-        // для перевірки порожнечі право r на самій директорії не потрібне
         let mut fs = setup("rmdir_without_read_on_target");
         fs.set_user(USER);
         fs.mkdir("d", 0o300).unwrap();
@@ -2458,7 +2456,6 @@ mod tests{
         fs.create_file("a", 0o644).unwrap();
         let sb_before = fs.superblock.clone();
 
-        // alloc_inode встигає змінити суперблок, add_entry потім падає
         assert_eq!(fs.create_file(&"n".repeat(60), 0o644), Err(FsError::ENAMETOOLONG));
         assert_eq!(fs.symlink("t", &"n".repeat(60)), Err(FsError::ENAMETOOLONG));
 
@@ -2599,7 +2596,7 @@ mod tests{
         assert_eq!(fs.move_file("a", "a/x"), Err(FsError::EINVAL));
         assert_eq!(fs.move_file("a", "a/b/x"), Err(FsError::EINVAL));
         assert_eq!(fs.move_file("a", "a/b/c/x"), Err(FsError::EINVAL));
-        assert_eq!(fs.move_file("a", "sl/x"), Err(FsError::EINVAL)); // через symlink
+        assert_eq!(fs.move_file("a", "sl/x"), Err(FsError::EINVAL));
 
         assert_eq!(counters(&fs), before);
         assert_eq!(fs.stat_file("a").unwrap().nlink, a_nlink);
@@ -2668,7 +2665,6 @@ mod tests{
 
     #[test]
     fn move_in_full_dir_block_does_not_lose_entries(){
-        // батько спільний: якщо читати його inode двічі, розширена директорія втратить записи
         let mut fs = setup("move_in_full_dir_block");
         for n in 2..(BLOCK_SIZE / ENTRY_SIZE) {
             fs.create_file(&format!("data{}", n), 0o644).unwrap();
@@ -2693,8 +2689,8 @@ mod tests{
         let before = counters(&fs);
 
         fs.set_user(USER);
-        assert_eq!(fs.move_file("ro/f", "ro/g"), Err(FsError::EACCES)); // немає w на старому батьку
-        assert_eq!(fs.move_file("x", "ro/x"), Err(FsError::EACCES));   // немає w на новому батьку
+        assert_eq!(fs.move_file("ro/f", "ro/g"), Err(FsError::EACCES)); 
+        assert_eq!(fs.move_file("x", "ro/x"), Err(FsError::EACCES));  
 
         fs.set_user(ROOT_USER);
         assert_eq!(counters(&fs), before);
@@ -2762,7 +2758,7 @@ mod tests{
         let mut fs = setup(name);
         fs.create_file("a", 0o644).unwrap();
         fs.mkdir("b", 0o755).unwrap();
-        drop(fs); // аварія: unmount не викликали
+        drop(fs);
         assert_eq!(raw_sb(name).clean_unmount, 0);
 
         let mut fs = remount(name).unwrap();
@@ -2876,7 +2872,7 @@ mod tests{
         changed.encode(&mut image);
 
         let pool = BufferPooll::new();
-        let mut j = Journal::new(dev, sb.journal_start, sb.journal_blocks).unwrap();
+        let mut j = Journal::new(dev, sb.journal_start, sb.journal_blocks, &pool).unwrap();
         j.begin().unwrap();
         j.write(0, &image).unwrap();
         j.write_log(&pool).unwrap();
@@ -2898,7 +2894,7 @@ mod tests{
 
         fs.create_file("big", 0o644).unwrap();
         let fd = fs.open("big", R | W).unwrap();
-        let mut left = 12 + 1024 + 2 * 1024 + 5;          // два блоки другого рівня
+        let mut left = 12 + 1024 + 2 * 1024 + 5;    
         while left > 0 {
             let n = left.min(256);
             fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
@@ -2906,7 +2902,6 @@ mod tests{
         }
         assert_clean(&mut fs);
 
-        // часткове зменшення з нерівною межею
         let mid = ((12 + 1024 + 700) * BLOCK_SIZE + 123) as u64;
         fs.truncate("big", mid).unwrap();
         assert_eq!(fs.stat_file("big").unwrap().size, mid);
@@ -2951,7 +2946,7 @@ mod tests{
         fs.create_file("big", 0o644).unwrap();
         let fd = fs.open("big", R | W).unwrap();
 
-        let blocks = 12 + 1024 + 13 * 1024;                 // 14 блоків другого рівня
+        let blocks = 12 + 1024 + 13 * 1024;              
         let data: Vec<u8> = (0..blocks * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
 
         let tx0 = fs.device.tx_id;
@@ -2996,5 +2991,26 @@ mod tests{
             fs.create_file(&format!("b/f{i}"), 0o644).unwrap();
         }
         fs.move_file("a/x", "b/x").unwrap();
+    }
+
+    #[test]
+    fn memory_budget_holds_after_heavy_ops() {
+        let mut fs = setup_with("mem_budget", 64 * MIB, None);
+        fs.create_file("big", 0o644).unwrap();
+        let fd = fs.open("big", R | W).unwrap();
+        let mut left = 12 + 1024 + 1024 + 5;
+        while left > 0 {
+            let n = left.min(256);
+            fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
+            left -= n;
+        }
+        fs.close(fd).unwrap();
+        fs.unlink("big").unwrap();
+
+        assert_eq!(fs.pool.in_use(), 0);
+        assert!(fs.pool.peak_in_use() <= POOLL_BUFFERS);
+        assert!(fs.pool.peak_bytes() <= MEMORY_BUDGET);
+        assert_eq!(fs.pool.allocated_bytes(), MEMORY_BUDGET);
+        println!("peak pool buffers: {}", fs.pool.peak_in_use());
     }
 }

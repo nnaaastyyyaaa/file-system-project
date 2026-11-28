@@ -78,7 +78,6 @@ pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: 
         return Err(FsError::EFBIG);
     }
 
-    // Дані звичайних файлів не журналюються, директорії та symlink так
     let journaled = inode.inode_type != Type::File;
 
     let blocks_need_to_write = (offset + need_to_write - 1) / BLOCK_SIZE as u64 - offset / BLOCK_SIZE as u64 + 1;

@@ -53,10 +53,10 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
             }
             inode_blocks.insert(curr_inode.single_indirect, curr_inode_id);
 
-            let mut single_pointers_block = [0u8; BLOCK_SIZE];
+            let mut single_pointers_block = pool.take()?;
             device.read(curr_inode.single_indirect, &mut single_pointers_block)?;
             for n in 0..POINTERS_PER_BLOCK{
-                let data_block = get_u32(&single_pointers_block, n as usize * 4);
+                let data_block = get_u32(&single_pointers_block[..], n as usize * 4);
                 if data_block == 0 {
                     continue;
                 }
@@ -74,10 +74,10 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
             }
             inode_blocks.insert(curr_inode.double_indirect, curr_inode_id);
     
-            let mut single_pointers_buff = [0u8; BLOCK_SIZE];
+            let mut single_pointers_buff = pool.take()?;
             device.read(curr_inode.double_indirect, &mut single_pointers_buff)?;
             for n in 0..POINTERS_PER_BLOCK{
-                let single_pointer_block_num = get_u32(&single_pointers_buff, n as usize * 4);
+                let single_pointer_block_num = get_u32(&single_pointers_buff[..], n as usize * 4);
                 if single_pointer_block_num == 0 {
                     continue;
                 }
@@ -86,10 +86,10 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
                 }
                 inode_blocks.insert(single_pointer_block_num, curr_inode_id);
     
-                let mut buff = [0u8; BLOCK_SIZE];
+                let mut buff = pool.take()?;
                 device.read(single_pointer_block_num, &mut buff)?;
                 for x in 0..POINTERS_PER_BLOCK{
-                    let data_block = get_u32(&buff, x as usize * 4);
+                    let data_block = get_u32(&buff[..], x as usize * 4);
                     if data_block == 0 {
                         continue;
                     }
@@ -104,7 +104,7 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
         }
 
         let block_in_bitmap = superblock.inode_bitmap_blocks_start + ( (curr_inode_id - 1)/ BITS_PER_BLOCK as u32);
-        let mut block = [0u8; BLOCK_SIZE];
+        let mut block = pool.take()?;
         device.read(block_in_bitmap, &mut block)?;
         let bit = get_bit(&block, (curr_inode_id as usize - 1) % BITS_PER_BLOCK);
         if !bit {
@@ -121,7 +121,7 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
 
     let mut zero_inodes = 0;
     for n in 0..superblock.total_inodes.div_ceil(BITS_PER_BLOCK as u32) {
-        let mut bitmap_block = [0u8; BLOCK_SIZE];
+        let mut bitmap_block = pool.take()?;
         device.read(superblock.inode_bitmap_blocks_start + n, &mut bitmap_block)?;
         zero_inodes += count_zero_bits(&bitmap_block);
 
@@ -140,7 +140,7 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
 
     let mut zero_blocks = 0;
     for n in 0..superblock.data_table_blocks.div_ceil(BITS_PER_BLOCK as u32) {
-        let mut bitmap_block = [0u8; BLOCK_SIZE];
+        let mut bitmap_block = pool.take()?;
         device.read(superblock.data_bitmap_blocks_start + n, &mut bitmap_block)?;
         zero_blocks += count_zero_bits(&bitmap_block);
 
@@ -224,7 +224,6 @@ mod tests {
         fs.close(fd).unwrap();
     }
 
-    // Перевертає біт у bitmap. Сама перевіряє, що порядок бітів збігається з get_bit.
     fn flip_bit<D: RawDevice>(device: &mut D, bitmap_start: u32, bit_index: usize) {
         let blk = bitmap_start + (bit_index / BITS_PER_BLOCK) as u32;
         let mut buf = [0u8; BLOCK_SIZE];
@@ -235,8 +234,6 @@ mod tests {
         assert_ne!(get_bit(&buf, i), before, "flip_bit: порядок бітів не збігається з get_bit");
         device.write(blk, &buf).unwrap();
     }
-
-    // ---------- коректні ФС: список має бути порожнім ----------
 
     #[test]
     fn fresh_fs_is_clean() {
@@ -259,7 +256,6 @@ mod tests {
 
     #[test]
     fn fs_with_big_file_is_clean() {
-        // single + double indirect; потрібен більший образ
         let mut fs = new_fs_sized("fsck_big", 16 * MIB);
         fs.create_file("big", 0o644).unwrap();
         let blocks = 12 + POINTERS_PER_BLOCK as usize + 5;
@@ -310,7 +306,6 @@ mod tests {
 
     #[test]
     fn open_unlinked_file_is_reported_until_closed() {
-        // fsck треба запускати, коли все закрито: відкритий, але видалений файл виглядає як витік
         let mut fs = new_fs("fsck_open_unlinked");
         fs.create_file("f", 0o644).unwrap();
         let fd = fs.open("f", R).unwrap();
@@ -320,8 +315,6 @@ mod tests {
         fs.close(fd).unwrap();
         assert_clean(&mut fs);
     }
-
-    // ---------- зіпсований образ: fsck має це побачити ----------
 
     #[test]
     fn detects_wrong_nlink() {
@@ -412,7 +405,7 @@ mod tests {
         let f = fs.create_file("f", 0o644).unwrap();
         write_data(&mut fs, "f", &vec![1u8; 2 * BLOCK_SIZE]);
         let mut inode = read_inode(&mut fs, f);
-        inode.size = 1; // другий блок тепер за межею size
+        inode.size = 1;
         write_inode(&mut fs, &inode);
 
         let problems = run(&mut fs);
@@ -425,7 +418,7 @@ mod tests {
         let f = fs.create_file("f", 0o644).unwrap();
         write_data(&mut fs, "f", &vec![1u8; BLOCK_SIZE]);
         let mut inode = read_inode(&mut fs, f);
-        inode.direct[0] = 1; // службовий блок
+        inode.direct[0] = 1;
         write_inode(&mut fs, &inode);
 
         let problems = run(&mut fs);
@@ -434,7 +427,6 @@ mod tests {
 
     #[test]
     fn terminates_and_detects_broken_dotdot() {
-        // ".." у b веде на саму b: fsck має завершитися і побачити розбіжність nlink
         let mut fs = new_fs("fsck_dotdot");
         fs.mkdir("a", 0o755).unwrap();
         let b = fs.mkdir("a/b", 0o755).unwrap();
@@ -447,7 +439,6 @@ mod tests {
 
     #[test]
     fn terminates_on_directory_cycle() {
-        // у b з'являється запис "loop" -> a, тож утворюється цикл a -> b -> a
         let mut fs = new_fs("fsck_cycle");
         let a = fs.mkdir("a", 0o755).unwrap();
         let b = fs.mkdir("a/b", 0o755).unwrap();
