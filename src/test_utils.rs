@@ -1,7 +1,35 @@
 use std::{env::temp_dir, path::PathBuf, process::id};
 
-use crate::{ alloc::alloc_inode, directory::add_entry, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, mem::BufferPooll, mkfs::mkfs, raw_device::{FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, FsResult}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, mem::BufferPooll, mkfs::mkfs, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 pub const MIB: u64 = 1024 * 1024;
+
+pub fn new_pool() -> BufferPooll {
+    BufferPooll::new()
+}
+
+pub struct FaultyDevice<D: RawDevice> {
+    pub inner: D,
+    pub ops_left: Option<usize>,
+}
+
+impl<D: RawDevice> FaultyDevice<D> {
+    pub fn new(inner: D) -> Self { Self { inner, ops_left: None } }
+    fn tick(&mut self) -> FsResult<()> {
+        if let Some(n) = self.ops_left.as_mut() {
+            if *n == 0 { return Err(FsError::CORRUPT); }
+            *n -= 1;
+        }
+        Ok(())
+    }
+}
+
+impl<D: RawDevice> RawDevice for FaultyDevice<D> {
+    fn read(&mut self, n: u32, b: &mut BLOCK) -> FsResult<()> { self.inner.read(n, b) }
+    fn write(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.tick()?; self.inner.write(n, b) }
+    fn write_data(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.tick()?; self.inner.write_data(n, b) }
+    fn sync(&mut self) -> FsResult<()> { self.tick()?; self.inner.sync() }
+    fn total_blocks(&self) -> u32 { self.inner.total_blocks() }
+}
 
 pub fn temp_image(name: &str) -> PathBuf{
     let mut buf = temp_dir();
@@ -84,4 +112,19 @@ pub fn inode(id: u32) -> Inode
         let b = mk_node(device, &pool, sb, a, "b", Type::Dir);
         let f = mk_node(device, &pool, sb, b, "f", Type::File);
         Tree { a, b, f, g, top }
+    }
+
+    pub fn filled(v: u8) -> BLOCK {
+        [v; BLOCK_SIZE]
+    }
+
+    pub fn read_raw<D: RawDevice>(d: &mut D, n: u32) -> BLOCK {
+        let mut b = [0u8; BLOCK_SIZE];
+        d.read(n, &mut b).unwrap();
+        b
+    }
+
+    pub fn assert_clean<D: RawDevice>(fs: &mut Fs<D>) -> FsResult<()> {
+     fsck(&mut fs.device, &mut fs.superblock, &fs.pool)?;
+     Ok(())
     }

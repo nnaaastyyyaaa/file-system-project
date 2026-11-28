@@ -17,6 +17,8 @@ use crate::{
 };
 
 const MAX_OPEN_FILES: usize = 64;
+const TRUNC_CHUNK_BLOCKS: u64 = 64;
+const WRITE_CHUNK_BLOCKS: usize = 64;
 
 #[derive(Debug, PartialEq, Copy, Clone)]
 pub struct OpenedFile {
@@ -100,6 +102,9 @@ impl<D: RawDevice> Fs<D> {
     }
 
     pub fn unmount(mut self) -> FsResult<D> {
+        if self.device.poisoned { 
+            return Err(FsError::CORRUPT); 
+        }
         if self.opened_files.iter().any(|f| f.is_some()) || !self.opened_inodes.is_empty() {
             return Err(FsError::EINVAL);
         }
@@ -118,17 +123,19 @@ impl<D: RawDevice> Fs<D> {
     }
 
     fn transaction<T, F>(&mut self, body: F) -> FsResult<T>
-    where
-        F: FnOnce(&mut Self) -> FsResult<T>,
+    where F: FnOnce(&mut Self) -> FsResult<T>,
     {
         let sb_backup = self.superblock.clone();
         self.device.begin()?;
 
         match body(self) {
-            Ok(value) => {
-                self.device.commit(&self.pool)?;
-                Ok(value)
-            }
+            Ok(value) => match self.device.commit(&self.pool) {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    self.superblock = sb_backup;
+                    Err(e)
+                }
+            },
             Err(e) => {
                 let _ = self.device.abort();
                 self.superblock = sb_backup;
@@ -142,15 +149,38 @@ impl<D: RawDevice> Fs<D> {
         free_inode(&mut self.superblock, id, &self.pool, &mut self.device)
     }
 
+    fn shrink_to(&mut self, id: u32, target: u64) -> FsResult<()> {
+        loop {
+            let finished = self.transaction(|fs| {
+                let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
+                let cur = inode.size;
+
+                if cur <= target {
+                    if cur < target {
+                        truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, target)?;
+                    }
+                    return Ok(true);
+                }
+
+                let bs = BLOCK_SIZE as u64;
+                let aligned = cur - cur % bs;
+                let next = aligned.saturating_sub(TRUNC_CHUNK_BLOCKS * bs).max(target);
+                truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, next)?;
+                Ok(next == target)
+            })?;
+            if finished {
+                return Ok(());
+            }
+        }
+    }
+
     fn maybe_free(&mut self, id: u32) -> FsResult<()> {
         let mut inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
-        let opened = self.opened_inodes.contains_key(&id);
-
-        if inode.nlink == 0 && !opened {
-            truncate_file(&mut self.device, &self.pool, &mut self.superblock, &mut inode, 0)?;
-            self.release_inode(id)?;
+        if inode.nlink != 0 || self.opened_inodes.contains_key(&id) {
+            return Ok(());
         }
-        Ok(())
+        self.shrink_to(id, 0)?;
+        self.transaction(|fs| fs.release_inode(id))
     }
 
     fn check_path(path: &str) -> FsResult<()> {
@@ -246,7 +276,7 @@ impl<D: RawDevice> Fs<D> {
     }
 
     pub fn unlink(&mut self, path: &str) -> FsResult<()> {
-        self.transaction(|fs| {
+        let id = self.transaction(|fs| {
             let (name, parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut parent = inode_table::read(parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
             check_access(&parent, &fs.current_user, W | X)?;
@@ -262,8 +292,9 @@ impl<D: RawDevice> Fs<D> {
 
             remove_entry(&mut fs.device, &mut fs.superblock, &mut parent, &fs.pool, &name)?;
             inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
-            fs.maybe_free(id)
-        })
+            Ok(id)
+        })?;
+        self.maybe_free(id)
     }
 
     pub fn open(&mut self, path: &str, flags: u16) -> FsResult<usize> {
@@ -308,7 +339,7 @@ impl<D: RawDevice> Fs<D> {
             None => return Err(FsError::CORRUPT),
         }
 
-        self.transaction(|fs| fs.maybe_free(id))
+        self.maybe_free(id)   
     }
 
     pub fn seek(&mut self, fd: usize, offset: u64) -> FsResult<()> {
@@ -328,15 +359,36 @@ impl<D: RawDevice> Fs<D> {
         }
         file.offset.checked_add(buff.len() as u64).ok_or(FsError::EFBIG)?;
 
-        let written = self.transaction(|fs| {
-            let mut inode = inode_table::read(file.inode_id, &mut fs.device, &fs.superblock, &fs.pool)?;
-            write_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, file.offset, buff)
-        })?;
+        let bs = BLOCK_SIZE as u64;
+        let mut done = 0usize;
+
+        while done < buff.len() {
+            let off = file.offset + done as u64;
+            let room = WRITE_CHUNK_BLOCKS * BLOCK_SIZE - (off % bs) as usize;
+            let n = room.min(buff.len() - done);
+            let part = &buff[done..done + n];
+
+            let res = self.transaction(|fs| {
+                let mut inode = inode_table::read(file.inode_id, &mut fs.device, &fs.superblock, &fs.pool)?;
+                write_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, off, part)
+            });
+
+            match res {
+                Ok(w) => {
+                    done += w as usize;
+                    if w < n as u64 {
+                        break;               
+                    }
+                }
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,         
+            }
+        }
 
         if let Some(Some(f)) = self.opened_files.get_mut(fd) {
-            f.offset += written;
+            f.offset += done as u64;
         }
-        Ok(written)
+        Ok(done as u64)
     }
 
     pub fn read(&mut self, fd: usize, buff: &mut [u8]) -> FsResult<u64> {
@@ -357,17 +409,13 @@ impl<D: RawDevice> Fs<D> {
     }
 
     pub fn truncate(&mut self, path: &str, size: u64) -> FsResult<()> {
-        self.transaction(|fs| {
-            let inode_id = resolve_full(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
-            let mut inode = inode_table::read(inode_id, &mut fs.device, &fs.superblock, &fs.pool)?;
-
-            if inode.inode_type != Type::File {
-                return Err(FsError::EISDIR);
-            }
-            check_access(&inode, &fs.current_user, W)?;
-
-            truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, size)
-        })
+        let id = resolve_full(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
+        let inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
+        if inode.inode_type != Type::File {
+            return Err(FsError::EISDIR);
+        }
+        check_access(&inode, &self.current_user, W)?;
+        self.shrink_to(id, size)
     }
 
     pub fn symlink(&mut self, link: &str, path: &str) -> FsResult<u32> {
@@ -456,7 +504,7 @@ impl<D: RawDevice> Fs<D> {
     pub fn rmdir(&mut self, path: &str) -> FsResult<()> {
         Self::check_path(path)?;
 
-        self.transaction(|fs| {
+        let id = self.transaction(|fs| {
             let (name, parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut parent = inode_table::read(parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
             check_access(&parent, &fs.current_user, W | X)?;
@@ -467,7 +515,6 @@ impl<D: RawDevice> Fs<D> {
                 return Err(FsError::ENOTDIR);
             }
 
-            // Без перевірки прав: для порожнечі нам не потрібне право r
             let not_empty = directory::list(&mut fs.device, &mut fs.superblock, &mut inode, &fs.pool)?
                 .into_iter()
                 .any(|(_, n)| n != "." && n != "..");
@@ -477,15 +524,15 @@ impl<D: RawDevice> Fs<D> {
             if fs.cwd == id {
                 return Err(FsError::EINVAL);
             }
-
             remove_entry(&mut fs.device, &mut fs.superblock, &mut parent, &fs.pool, &name)?;
-            truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, 0)?;
-            fs.release_inode(id)?;
+            inode.nlink = 0;
+            inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
 
             parent.nlink = parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
             inode_table::write(&parent, &mut fs.device, &fs.superblock, &fs.pool)?;
-            Ok(())
-        })
+            Ok(id)
+        })?;
+        self.maybe_free(id)
     }
 
     pub fn cd(&mut self, path: &str) -> FsResult<()> {
@@ -585,7 +632,7 @@ impl<D: RawDevice> Fs<D> {
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::{directory::{list, lookup}, dirent::ENTRY_SIZE, error::FsError, file_system_check::fsck, inode::Type, inode_table, journal::{Journal, commit_block, image_block}, mem::BufferPooll, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}, test_utils::{MIB, mk_node_tree, temp_image}};
+    use crate::{directory::{list, lookup}, dirent::ENTRY_SIZE, error::FsError, file_system_check::fsck, inode::Type, inode_table, journal::{Journal, MAX_TX_BLOCKS, commit_block, image_block}, mem::BufferPooll, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}, test_utils::{FaultyDevice, MIB, filled, full_image, mk_node_tree, read_raw, temp_image}};
 
     const USER: CurrentUser = CurrentUser { uid: 1000, gid: 1000 };
     const OTHER: CurrentUser = CurrentUser { uid: 2000, gid: 2000 };
@@ -2842,5 +2889,112 @@ mod tests{
 
         let fs = remount(name).unwrap();
         assert_eq!(fs.superblock.free_blocks, sb.free_blocks - 5);
+    }
+
+    #[test]
+    fn big_truncate_and_unlink_use_several_transactions() {
+        let mut fs = setup_with("big_split", 64 * MIB, None);
+        let before = counters(&fs);
+
+        fs.create_file("big", 0o644).unwrap();
+        let fd = fs.open("big", R | W).unwrap();
+        let mut left = 12 + 1024 + 2 * 1024 + 5;          // два блоки другого рівня
+        while left > 0 {
+            let n = left.min(256);
+            fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
+            left -= n;
+        }
+        assert_clean(&mut fs);
+
+        // часткове зменшення з нерівною межею
+        let mid = ((12 + 1024 + 700) * BLOCK_SIZE + 123) as u64;
+        fs.truncate("big", mid).unwrap();
+        assert_eq!(fs.stat_file("big").unwrap().size, mid);
+        assert_clean(&mut fs);
+
+        let tx0 = fs.device.tx_id;
+        fs.truncate("big", 0).unwrap();
+        assert!(fs.device.tx_id - tx0 >= 2, "очікували кілька транзакцій");
+        assert_eq!(counters(&fs), (before.0 - 1, before.1));
+
+        fs.close(fd).unwrap();
+        fs.unlink("big").unwrap();
+        assert_eq!(counters(&fs), before);
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn unlink_of_big_closed_file_frees_in_chunks() {
+        let mut fs = setup_with("big_unlink", 64 * MIB, None);
+        let before = counters(&fs);
+        fs.create_file("big", 0o644).unwrap();
+        let fd = fs.open("big", R | W).unwrap();
+        let mut left = 12 + 1024 + 2 * 1024;
+        while left > 0 {
+            let n = left.min(256);
+            fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
+            left -= n;
+        }
+        fs.close(fd).unwrap();
+
+        let tx0 = fs.device.tx_id;
+        fs.unlink("big").unwrap();
+        assert!(fs.device.tx_id - tx0 >= 3);  
+        assert_eq!(counters(&fs), before);
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn big_write_is_split_and_stays_consistent() {
+        let mut fs = setup_with("big_write", 128 * MIB, None);
+        let before = counters(&fs);
+        fs.create_file("big", 0o644).unwrap();
+        let fd = fs.open("big", R | W).unwrap();
+
+        let blocks = 12 + 1024 + 13 * 1024;                 // 14 блоків другого рівня
+        let data: Vec<u8> = (0..blocks * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+
+        let tx0 = fs.device.tx_id;
+        assert_eq!(fs.write(fd, &data).unwrap(), data.len() as u64);
+        assert!(fs.device.tx_id - tx0 >= 2);
+        assert_clean(&mut fs);
+
+        fs.seek(fd, 0).unwrap();
+        let mut back = vec![0u8; data.len()];
+        assert_eq!(fs.read(fd, &mut back).unwrap(), data.len() as u64);
+        assert!(back == data);
+
+        fs.close(fd).unwrap();
+        fs.unlink("big").unwrap();
+        assert_eq!(counters(&fs), before);
+    }
+
+    #[test]
+    fn unaligned_write_across_chunks_keeps_data() {
+        let mut fs = setup("unaligned_chunks");
+        fs.create_file("f", 0o644).unwrap();
+        let fd = fs.open("f", R | W).unwrap();
+        fs.seek(fd, 100).unwrap();
+        let data: Vec<u8> = (0..(200 * BLOCK_SIZE + 77)).map(|i| (i % 253) as u8).collect();
+        assert_eq!(fs.write(fd, &data).unwrap(), data.len() as u64);
+
+        fs.seek(fd, 100).unwrap();
+        let mut back = vec![0u8; data.len()];
+        fs.read(fd, &mut back).unwrap();
+        assert!(back == data);
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn worst_case_move_dir_across_parents_fits_in_one_tx() {
+        let mut fs = setup("worst_move");
+        fs.mkdir("a", 0o755).unwrap();
+        fs.mkdir("b", 0o755).unwrap();
+        fs.mkdir("a/x", 0o755).unwrap();
+        let per_block = BLOCK_SIZE / 64;
+        for i in 0..per_block {
+            fs.create_file(&format!("b/f{i}"), 0o644).unwrap();
+        }
+        fs.move_file("a/x", "b/x").unwrap();
     }
 }
