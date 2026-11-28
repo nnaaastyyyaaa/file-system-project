@@ -635,7 +635,7 @@ mod tests {
             let poisoned = fs.device.poisoned;
 
             let mut dev = fs.device.inner;
-            dev.ops_left = None;
+            dev.power_on();
             let mut fs = Fs::mount(dev, new_pool()).unwrap(); 
 
             match res {

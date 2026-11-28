@@ -46,9 +46,9 @@ fn sweep_unlink_file_with_data() {
     crash_sweep("fi_unlink", SIZE,
         &|fs: &mut CleanFs| {
             fs.create_file("/f", 0o644).unwrap();
-            let fd = fs.open("/f", W).unwrap();
-            fs.write(fd, &vec![5u8; 3 * BLOCK_SIZE]).unwrap();
-            fs.close(fd).unwrap();
+            let fd = fs.open_fd("/f", W).unwrap();
+            fs.write_fd(fd, &vec![5u8; 3 * BLOCK_SIZE]).unwrap();
+            fs.close_fd(fd).unwrap();
         },
         &|fs: &mut CrashFs| fs.unlink("/f"),
         Expect::Atomic, REPLAY);
@@ -67,12 +67,12 @@ fn sweep_append_to_new_blocks() {
     crash_sweep("fi_append", SIZE,
         &|fs: &mut CleanFs| { fs.create_file("/f", 0o644).unwrap(); },
         &|fs: &mut CrashFs| {
-            let fd = fs.open("/f", W)?;
+            let fd = fs.open_fd("/f", W)?;
             let data = vec![7u8; 20 * BLOCK_SIZE];
-            if fs.write(fd, &data)? != data.len() as u64 {
+            if fs.write_fd(fd, &data)? != data.len() as u64 {
                 return Err(FsError::FAULTYCRASH);
             }
-            fs.close(fd)
+            fs.close_fd(fd)
         },
         Expect::Atomic, REPLAY);
 }
@@ -82,12 +82,12 @@ fn sweep_write_two_chunks() {
     crash_sweep("fi_write2", SIZE,
         &|fs: &mut CleanFs| { fs.create_file("/f", 0o644).unwrap(); },
         &|fs: &mut CrashFs| {
-            let fd = fs.open("/f", W)?;
+            let fd = fs.open_fd("/f", W)?;
             let data = vec![7u8; 70 * BLOCK_SIZE];
-            if fs.write(fd, &data)? != data.len() as u64 {
+            if fs.write_fd(fd, &data)? != data.len() as u64 {
                 return Err(FsError::FAULTYCRASH);
             }
-            fs.close(fd)
+            fs.close_fd(fd)
         },
         Expect::Steps(&|fs: &mut CleanFs| {
             matches!(fs.stat_file("/f"), Ok(i) if i.size == (64 * BLOCK_SIZE) as u64)
@@ -101,13 +101,38 @@ fn sweep_truncate_in_steps() {
     crash_sweep("fi_trunc", SIZE,
         &|fs: &mut CleanFs| {
             fs.create_file("/big", 0o644).unwrap();
-            let fd = fs.open("/big", W).unwrap();
-            fs.write(fd, &vec![1u8; ORIGINAL as usize]).unwrap();
-            fs.close(fd).unwrap();
+            let fd = fs.open_fd("/big", W).unwrap();
+            fs.write_fd(fd, &vec![1u8; ORIGINAL as usize]).unwrap();
+            fs.close_fd(fd).unwrap();
         },
         &|fs: &mut CrashFs| fs.truncate("/big", 0),
         Expect::Steps(&|fs: &mut CleanFs| {
             matches!(fs.stat_file("/big"), Ok(i) if i.size > 0 && i.size < ORIGINAL)
         }),
         0);
+}
+
+#[test]
+fn sweep_write_by_path_two_chunks() {
+    crash_sweep("fi_write_path", SIZE,
+        &|fs: &mut CleanFs| { fs.create_file("/f", 0o644).unwrap(); },
+        &|fs: &mut CrashFs| {
+            let data = vec![7u8; 70 * BLOCK_SIZE];
+            if fs.write("/f", 0, &data)? != data.len() as u64 {
+                return Err(FsError::FAULTYCRASH);
+            }
+            Ok(())
+        },
+        Expect::Steps(&|fs: &mut CleanFs| {
+            matches!(fs.stat_file("/f"), Ok(i) if i.size == (64 * BLOCK_SIZE) as u64)
+        }),
+        0);
+}
+
+#[test]
+fn sweep_rename_in_same_dir() {
+    crash_sweep("fi_rename", SIZE,
+        &|fs: &mut CleanFs| { fs.mkdir("/a", 0o755).unwrap(); },
+        &|fs: &mut CrashFs| fs.rename("/a", "/b"),
+        Expect::Atomic, REPLAY);
 }

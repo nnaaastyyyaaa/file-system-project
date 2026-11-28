@@ -274,8 +274,19 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn unlink(&mut self, path: &str) -> FsResult<()> {
-        let id = self.transaction(|fs| {
+    fn can_reclaim_in_tx(&self, inode: &Inode) -> bool {
+        inode.nlink == 0
+            && !self.opened_inodes.contains_key(&inode.id)
+            && inode.size <= TRUNC_CHUNK_BLOCKS * BLOCK_SIZE as u64
+    }
+
+    fn reclaim_in_tx(&mut self, inode: &mut Inode) -> FsResult<()> {
+        truncate_file(&mut self.device, &self.pool, &mut self.superblock, inode, 0)?;
+        self.release_inode(inode.id)
+    }
+
+    fn unlink_tx(&mut self, path: &str, reclaim: bool) -> FsResult<(u32, bool)> {
+        self.transaction(|fs| {
             let (name, parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut parent = inode_table::read(parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
             check_access(&parent, &fs.current_user, W | X)?;
@@ -291,23 +302,104 @@ impl<D: RawDevice> Fs<D> {
 
             remove_entry(&mut fs.device, &mut fs.superblock, &mut parent, &fs.pool, &name)?;
             inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
-            Ok(id)
-        })?;
-        self.maybe_free(id)
+
+            if reclaim && fs.can_reclaim_in_tx(&inode) {
+                fs.reclaim_in_tx(&mut inode)?;
+                return Ok((id, true));
+            }
+            Ok((id, false))
+        })
     }
 
-    pub fn open(&mut self, path: &str, flags: u16) -> FsResult<usize> {
-        if flags & (R | W) == 0 || flags & !(R | W) != 0 {
-            return Err(FsError::EINVAL);
+    pub fn unlink(&mut self, path: &str) -> FsResult<()> {
+        let (id, freed) = match self.unlink_tx(path, true) {
+            Err(FsError::TXFULL) => self.unlink_tx(path, false)?,
+            other => other?,
+        };
+        if !freed {
+            self.maybe_free(id)?;
         }
+        Ok(())
+    }
 
+    fn file_for_io(&mut self, path: &str, need: u16) -> FsResult<Inode> {
         let inode_id = resolve_full(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
         let inode = inode_table::read(inode_id, &mut self.device, &self.superblock, &self.pool)?;
 
         if inode.inode_type != Type::File && inode.inode_type != Type::Symlink {
             return Err(FsError::EISDIR);
         }
-        check_access(&inode, &self.current_user, flags)?;
+        check_access(&inode, &self.current_user, need)?;
+        Ok(inode)
+    }
+
+    fn write_at(&mut self, inode_id: u32, offset: u64, buff: &[u8]) -> FsResult<u64> {
+        offset.checked_add(buff.len() as u64).ok_or(FsError::EFBIG)?;
+
+        let bs = BLOCK_SIZE as u64;
+        let mut done = 0usize;
+
+        while done < buff.len() {
+            let off = offset + done as u64;
+            let room = WRITE_CHUNK_BLOCKS * BLOCK_SIZE - (off % bs) as usize;
+            let n = room.min(buff.len() - done);
+            let part = &buff[done..done + n];
+
+            let res = self.transaction(|fs| {
+                let mut inode = inode_table::read(inode_id, &mut fs.device, &fs.superblock, &fs.pool)?;
+                write_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, off, part)
+            });
+
+            match res {
+                Ok(w) => {
+                    done += w as usize;
+                    if w < n as u64 {
+                        break;
+                    }
+                }
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(done as u64)
+    }
+
+    /// Write(path, offset, data): повертає кількість записаних байтів.
+    /// Якщо місце скінчилося посеред запису, повертає частково записане число;
+    /// ENOSPC лише тоді, коли не записано жодного байта.
+    pub fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> FsResult<u64> {
+        let inode = self.file_for_io(path, W)?;
+        self.write_at(inode.id, offset, data)
+    }
+
+    /// Read(path, offset, length): повертає до `length` байтів, починаючи з `offset`.
+    /// За межею розміру файлу даних немає, тому результат може бути коротшим (або порожнім).
+    pub fn read(&mut self, path: &str, offset: u64, length: usize) -> FsResult<Vec<u8>> {
+        let mut inode = self.file_for_io(path, R)?;
+        offset.checked_add(length as u64).ok_or(FsError::EFBIG)?;
+
+        let available = inode.size.saturating_sub(offset);
+        let n = (length as u64).min(available) as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut out = vec![0u8; n];
+        let read = read_file(&mut self.device, &self.pool, &mut self.superblock, &mut inode, offset, &mut out)?;
+        out.truncate(read as usize);
+        Ok(out)
+    }
+
+    pub fn rename(&mut self, old_path: &str, new_path: &str) -> FsResult<()> {
+        self.move_file(old_path, new_path)
+    }
+
+    pub fn open_fd(&mut self, path: &str, flags: u16) -> FsResult<usize> {
+        if flags & (R | W) == 0 || flags & !(R | W) != 0 {
+            return Err(FsError::EINVAL);
+        }
+
+        let inode = self.file_for_io(path, flags)?;
 
         let fd = match self.opened_files.iter().position(|el| el.is_none()) {
             Some(fd) => fd,
@@ -325,7 +417,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(fd)
     }
 
-    pub fn close(&mut self, fd: usize) -> FsResult<()> {
+    pub fn close_fd(&mut self, fd: usize) -> FsResult<()> {
         let id = self.opened_files
             .get_mut(fd)
             .and_then(|slot| slot.take())
@@ -338,10 +430,10 @@ impl<D: RawDevice> Fs<D> {
             None => return Err(FsError::CORRUPT),
         }
 
-        self.maybe_free(id)   
+        self.maybe_free(id)
     }
 
-    pub fn seek(&mut self, fd: usize, offset: u64) -> FsResult<()> {
+    pub fn seek_fd(&mut self, fd: usize, offset: u64) -> FsResult<()> {
         let file = self.opened_files
             .get_mut(fd)
             .and_then(|slot| slot.as_mut())
@@ -350,47 +442,22 @@ impl<D: RawDevice> Fs<D> {
         Ok(())
     }
 
-    pub fn write(&mut self, fd: usize, buff: &[u8]) -> FsResult<u64> {
+    pub fn write_fd(&mut self, fd: usize, buff: &[u8]) -> FsResult<u64> {
         let file = self.opened_files.get(fd).copied().flatten().ok_or(FsError::EINVAL)?;
 
         if file.flags & W == 0 {
             return Err(FsError::EACCES);
         }
-        file.offset.checked_add(buff.len() as u64).ok_or(FsError::EFBIG)?;
 
-        let bs = BLOCK_SIZE as u64;
-        let mut done = 0usize;
-
-        while done < buff.len() {
-            let off = file.offset + done as u64;
-            let room = WRITE_CHUNK_BLOCKS * BLOCK_SIZE - (off % bs) as usize;
-            let n = room.min(buff.len() - done);
-            let part = &buff[done..done + n];
-
-            let res = self.transaction(|fs| {
-                let mut inode = inode_table::read(file.inode_id, &mut fs.device, &fs.superblock, &fs.pool)?;
-                write_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, off, part)
-            });
-
-            match res {
-                Ok(w) => {
-                    done += w as usize;
-                    if w < n as u64 {
-                        break;               
-                    }
-                }
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,         
-            }
-        }
+        let done = self.write_at(file.inode_id, file.offset, buff)?;
 
         if let Some(Some(f)) = self.opened_files.get_mut(fd) {
-            f.offset += done as u64;
+            f.offset += done;
         }
-        Ok(done as u64)
+        Ok(done)
     }
 
-    pub fn read(&mut self, fd: usize, buff: &mut [u8]) -> FsResult<u64> {
+    pub fn read_fd(&mut self, fd: usize, buff: &mut [u8]) -> FsResult<u64> {
         let file = self.opened_files.get(fd).copied().flatten().ok_or(FsError::EINVAL)?;
 
         if file.flags & R == 0 {
@@ -500,10 +567,8 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn rmdir(&mut self, path: &str) -> FsResult<()> {
-        Self::check_path(path)?;
-
-        let id = self.transaction(|fs| {
+    fn rmdir_tx(&mut self, path: &str, reclaim: bool) -> FsResult<(u32, bool)> {
+        self.transaction(|fs| {
             let (name, parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut parent = inode_table::read(parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
             check_access(&parent, &fs.current_user, W | X)?;
@@ -529,9 +594,26 @@ impl<D: RawDevice> Fs<D> {
 
             parent.nlink = parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
             inode_table::write(&parent, &mut fs.device, &fs.superblock, &fs.pool)?;
-            Ok(id)
-        })?;
-        self.maybe_free(id)
+
+            if reclaim && fs.can_reclaim_in_tx(&inode) {
+                fs.reclaim_in_tx(&mut inode)?;
+                return Ok((id, true));
+            }
+            Ok((id, false))
+        })
+    }
+
+    pub fn rmdir(&mut self, path: &str) -> FsResult<()> {
+        Self::check_path(path)?;
+
+        let (id, freed) = match self.rmdir_tx(path, true) {
+            Err(FsError::TXFULL) => self.rmdir_tx(path, false)?,
+            other => other?,
+        };
+        if !freed {
+            self.maybe_free(id)?;
+        }
+        Ok(())
     }
 
     pub fn cd(&mut self, path: &str) -> FsResult<()> {
@@ -1056,17 +1138,17 @@ mod tests{
         let mut fs = setup("link_survives_removal_of_original_name");
 
         fs.create_file("data", 0o644).unwrap();
-        let fd = fs.open("data", R | W).unwrap();
-        fs.write(fd, b"hello").unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("data", R | W).unwrap();
+        fs.write_fd(fd, b"hello").unwrap();
+        fs.close_fd(fd).unwrap();
         fs.link("data", "other").unwrap();
         fs.unlink("data").unwrap();
 
-        let fd = fs.open("other", R).unwrap();
+        let fd = fs.open_fd("other", R).unwrap();
         let mut buf = [0u8; 5];
-        assert_eq!(fs.read(fd, &mut buf).unwrap(), 5);
+        assert_eq!(fs.read_fd(fd, &mut buf).unwrap(), 5);
         assert_eq!(&buf, b"hello");
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         assert_clean(&mut fs);
     }
 
@@ -1170,10 +1252,10 @@ mod tests{
         let mut fs = setup("open_return_correct_fd");
 
         fs.create_file("data", 0o644).unwrap();
-        assert_eq!(fs.open("data", R).unwrap(), 0);
+        assert_eq!(fs.open_fd("data", R).unwrap(), 0);
 
         fs.create_file("new_data", 0o644).unwrap();
-        assert_eq!(fs.open("new_data", R).unwrap(), 1);
+        assert_eq!(fs.open_fd("new_data", R).unwrap(), 1);
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1182,7 +1264,7 @@ mod tests{
         let mut fs = setup("open_save_correct_opened_file");
 
         let id = fs.create_file("data", 0o644).unwrap();
-        let fd = fs.open("data", R).unwrap();
+        let fd = fs.open_fd("data", R).unwrap();
 
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: 0, flags: R }));
         assert_eq!(fs.pool.in_use(), 0);
@@ -1192,7 +1274,7 @@ mod tests{
     fn open_unknown_name_return_error(){
         let mut fs = setup("open_unknown_name_return_error");
 
-        assert_eq!(fs.open("data", R), Err(FsError::ENOENT));
+        assert_eq!(fs.open_fd("data", R), Err(FsError::ENOENT));
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1200,8 +1282,8 @@ mod tests{
     fn open_dir_name_return_eisdir(){
         let mut fs = setup("open_dir_name_return_eisdir");
 
-        assert_eq!(fs.open(".", R), Err(FsError::EISDIR));
-        assert_eq!(fs.open("..", R), Err(FsError::EISDIR));
+        assert_eq!(fs.open_fd(".", R), Err(FsError::EISDIR));
+        assert_eq!(fs.open_fd("..", R), Err(FsError::EISDIR));
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1211,11 +1293,11 @@ mod tests{
 
         for n in 0..MAX_OPEN_FILES{
             fs.create_file(&format!("data{}",n), 0o644).unwrap();
-            fs.open(&format!("data{}",n), R).unwrap();
+            fs.open_fd(&format!("data{}",n), R).unwrap();
         }
         fs.create_file("data64", 0o644).unwrap();
 
-        assert_eq!(fs.open("data64", R), Err(FsError::ENOMEM));
+        assert_eq!(fs.open_fd("data64", R), Err(FsError::ENOMEM));
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1226,9 +1308,9 @@ mod tests{
         let id_a = fs.create_file("a", 0o644).unwrap();
         let id_b = fs.create_file("b", 0o644).unwrap();
 
-        let fd_a = fs.open("a", R).unwrap();
-        let fd_b = fs.open("b", R).unwrap();
-        let fd_a2 = fs.open("a", R).unwrap();
+        let fd_a = fs.open_fd("a", R).unwrap();
+        let fd_b = fs.open_fd("b", R).unwrap();
+        let fd_a2 = fs.open_fd("a", R).unwrap();
 
         assert_eq!((fd_a, fd_b, fd_a2), (0, 1, 2));
 
@@ -1249,10 +1331,10 @@ mod tests{
         fs.create_file("ro", 0o444).unwrap();
         fs.set_user(USER);
 
-        let fd = fs.open("ro", R).unwrap();
-        assert_eq!(fs.open("ro", W), Err(FsError::EACCES));
-        assert_eq!(fs.open("ro", R | W), Err(FsError::EACCES));
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("ro", R).unwrap();
+        assert_eq!(fs.open_fd("ro", W), Err(FsError::EACCES));
+        assert_eq!(fs.open_fd("ro", R | W), Err(FsError::EACCES));
+        fs.close_fd(fd).unwrap();
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1263,9 +1345,9 @@ mod tests{
         fs.create_file("a", 0o000).unwrap();
         fs.set_user(USER);
 
-        assert_eq!(fs.open("a", 0), Err(FsError::EINVAL));
-        assert_eq!(fs.open("a", X), Err(FsError::EINVAL));
-        assert_eq!(fs.open("a", R), Err(FsError::EACCES));
+        assert_eq!(fs.open_fd("a", 0), Err(FsError::EINVAL));
+        assert_eq!(fs.open_fd("a", X), Err(FsError::EINVAL));
+        assert_eq!(fs.open_fd("a", R), Err(FsError::EACCES));
 
         assert!(fs.opened_files.is_empty());
         assert!(fs.opened_inodes.is_empty());
@@ -1276,9 +1358,9 @@ mod tests{
         let mut fs = setup("close_correctly_updates_tables");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         assert_eq!(fs.opened_files[fd], None);
         assert_eq!(fs.opened_inodes.get(&id), None);
         assert_eq!(fs.pool.in_use(), 0);
@@ -1289,16 +1371,16 @@ mod tests{
         let mut fs = setup("close_one_of_two_fds_keeps_counter");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd1 = fs.open("a", R).unwrap();
-        let fd2 = fs.open("a", R).unwrap();
+        let fd1 = fs.open_fd("a", R).unwrap();
+        let fd2 = fs.open_fd("a", R).unwrap();
         assert_eq!(fs.opened_inodes.get(&id), Some(&2));
 
-        fs.close(fd1).unwrap();
+        fs.close_fd(fd1).unwrap();
         assert_eq!(fs.opened_files[fd1], None);
         assert_eq!(fs.opened_files[fd2], Some(OpenedFile { inode_id: id, offset: 0, flags: R }));
         assert_eq!(fs.opened_inodes.get(&id), Some(&1));
 
-        fs.close(fd2).unwrap();
+        fs.close_fd(fd2).unwrap();
         assert_eq!(fs.opened_files[fd2], None);
         assert!(fs.opened_inodes.is_empty());
         assert_eq!(fs.pool.in_use(), 0);
@@ -1309,15 +1391,15 @@ mod tests{
         let mut fs = setup("close_invalid_fd_returns_err_and_changes_nothing");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        fs.open("a", R).unwrap();
-        fs.close(0).unwrap();
+        fs.open_fd("a", R).unwrap();
+        fs.close_fd(0).unwrap();
 
         let files_before = fs.opened_files.clone();
         let inodes_before = fs.opened_inodes.clone();
         let counters_before = counters(&fs);
 
-        assert_eq!(fs.close(0), Err(FsError::EINVAL));
-        assert_eq!(fs.close(100), Err(FsError::EINVAL));
+        assert_eq!(fs.close_fd(0), Err(FsError::EINVAL));
+        assert_eq!(fs.close_fd(100), Err(FsError::EINVAL));
 
         assert_eq!(fs.opened_files, files_before);
         assert_eq!(fs.opened_inodes, inodes_before);
@@ -1331,10 +1413,10 @@ mod tests{
         let mut fs = setup("double_close_returns_err");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
 
-        assert_eq!(fs.close(fd), Ok(()));
-        assert_eq!(fs.close(fd), Err(FsError::EINVAL));
+        assert_eq!(fs.close_fd(fd), Ok(()));
+        assert_eq!(fs.close_fd(fd), Err(FsError::EINVAL));
 
         assert_eq!(fs.opened_files[fd], None);
         assert!(fs.opened_inodes.is_empty());
@@ -1349,18 +1431,18 @@ mod tests{
         let id_b = fs.create_file("b", 0o644).unwrap();
         let id_c = fs.create_file("c", 0o644).unwrap();
 
-        assert_eq!(fs.open("a", R).unwrap(), 0);
-        assert_eq!(fs.open("b", R).unwrap(), 1);
-        assert_eq!(fs.open("c", R).unwrap(), 2);
+        assert_eq!(fs.open_fd("a", R).unwrap(), 0);
+        assert_eq!(fs.open_fd("b", R).unwrap(), 1);
+        assert_eq!(fs.open_fd("c", R).unwrap(), 2);
 
-        fs.close(1).unwrap();
+        fs.close_fd(1).unwrap();
         assert_eq!(fs.opened_files.len(), 3);
         assert_eq!(fs.opened_files[0], Some(OpenedFile { inode_id: id_a, offset: 0, flags: R }));
         assert_eq!(fs.opened_files[1], None);
         assert_eq!(fs.opened_files[2], Some(OpenedFile { inode_id: id_c, offset: 0, flags: R }));
         assert_eq!(fs.opened_inodes.get(&id_b), None);
 
-        assert_eq!(fs.open("c", R).unwrap(), 1);
+        assert_eq!(fs.open_fd("c", R).unwrap(), 1);
         assert_eq!(fs.opened_files[1], Some(OpenedFile { inode_id: id_c, offset: 0, flags: R }));
         assert_eq!(fs.opened_inodes.get(&id_c), Some(&2));
         assert_eq!(fs.opened_files.len(), 3);
@@ -1374,7 +1456,7 @@ mod tests{
         let id = fs.create_file("a", 0o644).unwrap();
         let (inodes_before, blocks_before) = counters(&fs);
 
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
         fs.unlink("a").unwrap();
 
         assert_eq!(fs.stat_file("a"), Err(FsError::ENOENT));
@@ -1384,7 +1466,7 @@ mod tests{
         assert_eq!(fs.superblock.free_inodes, inodes_before);
         assert_eq!(fs.opened_inodes.get(&id), Some(&1));
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
 
         inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool).unwrap();
         assert_eq!(inode.inode_type, Type::Free);
@@ -1402,7 +1484,7 @@ mod tests{
         fs.link("a", "b").unwrap();
         let (inodes_before, blocks_before) = counters(&fs);
 
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
 
         fs.unlink("a").unwrap();
         assert_eq!(fs.stat_file("b").unwrap().nlink, 1);
@@ -1414,7 +1496,7 @@ mod tests{
         assert_eq!(inode.nlink, 0);
         assert_eq!(fs.superblock.free_inodes, inodes_before);
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
 
         assert!(fs.opened_inodes.is_empty());
         assert_eq!(counters(&fs), (inodes_before + 1, blocks_before));
@@ -1428,10 +1510,10 @@ mod tests{
 
         let id_a = fs.create_file("a", 0o644).unwrap();
         let id_b = fs.create_file("b", 0o644).unwrap();
-        let fd_a = fs.open("a", R).unwrap();
-        let fd_b = fs.open("b", R).unwrap();
+        let fd_a = fs.open_fd("a", R).unwrap();
+        let fd_b = fs.open_fd("b", R).unwrap();
 
-        fs.seek(fd_a, 100).unwrap();
+        fs.seek_fd(fd_a, 100).unwrap();
 
         assert_eq!(fs.opened_files[fd_a], Some(OpenedFile { inode_id: id_a, offset: 100, flags: R }));
         assert_eq!(fs.opened_files[fd_b], Some(OpenedFile { inode_id: id_b, offset: 0, flags: R }));
@@ -1442,19 +1524,19 @@ mod tests{
     fn seek_invalid_fd_returns_err_and_changes_nothing(){
         let mut fs = setup("seek_invalid_fd_returns_err_and_changes_nothing");
 
-        assert_eq!(fs.seek(0, 10), Err(FsError::EINVAL));
+        assert_eq!(fs.seek_fd(0, 10), Err(FsError::EINVAL));
 
         fs.create_file("a", 0o644).unwrap();
         fs.create_file("b", 0o644).unwrap();
-        fs.open("a", R).unwrap();
-        fs.open("b", R).unwrap();
-        fs.close(0).unwrap();
+        fs.open_fd("a", R).unwrap();
+        fs.open_fd("b", R).unwrap();
+        fs.close_fd(0).unwrap();
 
         let files_before = fs.opened_files.clone();
         let inodes_before = fs.opened_inodes.clone();
 
-        assert_eq!(fs.seek(0, 10), Err(FsError::EINVAL));
-        assert_eq!(fs.seek(100, 10), Err(FsError::EINVAL));
+        assert_eq!(fs.seek_fd(0, 10), Err(FsError::EINVAL));
+        assert_eq!(fs.seek_fd(100, 10), Err(FsError::EINVAL));
 
         assert_eq!(fs.opened_files, files_before);
         assert_eq!(fs.opened_inodes, inodes_before);
@@ -1466,11 +1548,11 @@ mod tests{
         let mut fs = setup("seek_two_fds_of_same_file_have_independent_offsets");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd1 = fs.open("a", R).unwrap();
-        let fd2 = fs.open("a", R).unwrap();
+        let fd1 = fs.open_fd("a", R).unwrap();
+        let fd2 = fs.open_fd("a", R).unwrap();
 
-        fs.seek(fd1, 5).unwrap();
-        fs.seek(fd2, 50).unwrap();
+        fs.seek_fd(fd1, 5).unwrap();
+        fs.seek_fd(fd2, 50).unwrap();
 
         assert_eq!(fs.opened_files[fd1], Some(OpenedFile { inode_id: id, offset: 5, flags: R }));
         assert_eq!(fs.opened_files[fd2], Some(OpenedFile { inode_id: id, offset: 50, flags: R }));
@@ -1483,13 +1565,13 @@ mod tests{
         let mut fs = setup("seek_twice_overwrites_offset");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
 
-        fs.seek(fd, 1000).unwrap();
-        fs.seek(fd, 7).unwrap();
+        fs.seek_fd(fd, 1000).unwrap();
+        fs.seek_fd(fd, 7).unwrap();
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: 7, flags: R }));
 
-        fs.seek(fd, 0).unwrap();
+        fs.seek_fd(fd, 0).unwrap();
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: 0, flags: R }));
         assert_eq!(fs.pool.in_use(), 0);
     }
@@ -1499,13 +1581,13 @@ mod tests{
         let mut fs = setup("seek_does_not_touch_disk_state");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
 
         let inode_before = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool).unwrap();
         let counters_before = counters(&fs);
         let opened_before = fs.opened_inodes.clone();
 
-        fs.seek(fd, 12345).unwrap();
+        fs.seek_fd(fd, 12345).unwrap();
 
         let inode_after = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool).unwrap();
         assert_eq!(inode_after, inode_before);
@@ -1519,11 +1601,11 @@ mod tests{
         let mut fs = setup("reopened_slot_starts_with_zero_offset");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
-        fs.seek(fd, 500).unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
+        fs.seek_fd(fd, 500).unwrap();
+        fs.close_fd(fd).unwrap();
 
-        let fd2 = fs.open("a", R).unwrap();
+        let fd2 = fs.open_fd("a", R).unwrap();
         assert_eq!(fd2, fd);
         assert_eq!(fs.opened_files[fd2], Some(OpenedFile { inode_id: id, offset: 0, flags: R }));
         assert_eq!(fs.pool.in_use(), 0);
@@ -1534,14 +1616,14 @@ mod tests{
         let mut fs = setup("seek_works_on_unlinked_opened_file");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
         fs.unlink("a").unwrap();
 
-        assert_eq!(fs.seek(fd, 42), Ok(()));
+        assert_eq!(fs.seek_fd(fd, 42), Ok(()));
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: 42, flags: R }));
 
-        fs.close(fd).unwrap();
-        assert_eq!(fs.seek(fd, 1), Err(FsError::EINVAL));
+        fs.close_fd(fd).unwrap();
+        assert_eq!(fs.seek_fd(fd, 1), Err(FsError::EINVAL));
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1550,9 +1632,9 @@ mod tests{
         let mut fs = setup("write_file_returns_written_and_moves_offset");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         let text = "Hello, my name is Nastya".as_bytes();
-        let written = fs.write(fd, text).unwrap();
+        let written = fs.write_fd(fd, text).unwrap();
 
         assert_eq!(written, text.len() as u64);
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: written, flags: R | W }));
@@ -1564,14 +1646,14 @@ mod tests{
         let mut fs = setup("two_writes_in_row_append_offset");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         let text = "Hello".as_bytes();
         let text2 = "World".as_bytes();
 
-        fs.write(fd, text).unwrap();
+        fs.write_fd(fd, text).unwrap();
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: text.len() as u64, flags: R | W }));
 
-        fs.write(fd, text2).unwrap();
+        fs.write_fd(fd, text2).unwrap();
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: (text.len() + text2.len()) as u64, flags: R | W }));
         assert_eq!(fs.pool.in_use(), 0);
     }
@@ -1580,19 +1662,19 @@ mod tests{
     fn write_empty_buff_changes_nothing(){
         let mut fs = setup("write_empty_buff_changes_nothing");
 
-        assert_eq!(fs.write(0, b""), Err(FsError::EINVAL));
+        assert_eq!(fs.write_fd(0, b""), Err(FsError::EINVAL));
 
         fs.create_file("a", 0o644).unwrap();
         fs.create_file("b", 0o644).unwrap();
-        fs.open("a", R | W).unwrap();
-        fs.open("b", R | W).unwrap();
-        fs.close(0).unwrap();
+        fs.open_fd("a", R | W).unwrap();
+        fs.open_fd("b", R | W).unwrap();
+        fs.close_fd(0).unwrap();
 
         let files_before = fs.opened_files.clone();
         let blocks_before = fs.superblock.free_blocks;
 
-        assert_eq!(fs.write(0, b"x"), Err(FsError::EINVAL));
-        assert_eq!(fs.write(100, b"x"), Err(FsError::EINVAL));
+        assert_eq!(fs.write_fd(0, b"x"), Err(FsError::EINVAL));
+        assert_eq!(fs.write_fd(100, b"x"), Err(FsError::EINVAL));
 
         assert_eq!(fs.opened_files, files_before);
         assert_eq!(fs.superblock.free_blocks, blocks_before);
@@ -1604,8 +1686,8 @@ mod tests{
         let mut fs = setup("write_invalid_fd_returns_err_and_changes_nothing");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"").unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"").unwrap();
 
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: 0, flags: R | W }));
     }
@@ -1615,11 +1697,11 @@ mod tests{
         let mut fs = setup_with("write_to_full_disk_is_partial_then_enospc", 2 * MIB, Some(32));
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"old").unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"old").unwrap();
 
         let huge = vec![0u8; 500 * BLOCK_SIZE];
-        let written = fs.write(fd, &huge).unwrap();
+        let written = fs.write_fd(fd, &huge).unwrap();
 
         assert!(written > 0 && written < huge.len() as u64);
         assert_eq!(fs.opened_files[fd], Some(OpenedFile { inode_id: id, offset: 3 + written, flags: R | W }));
@@ -1627,7 +1709,7 @@ mod tests{
         assert_eq!(fs.superblock.free_blocks, 0);
 
         let offset_before = fs.opened_files[fd];
-        assert_eq!(fs.write(fd, b"x"), Err(FsError::ENOSPC));
+        assert_eq!(fs.write_fd(fd, b"x"), Err(FsError::ENOSPC));
         assert_eq!(fs.opened_files[fd], offset_before);
         assert_eq!(fs.stat_file("a").unwrap().size, 3 + written);
         assert_eq!(fs.pool.in_use(), 0);
@@ -1638,10 +1720,10 @@ mod tests{
         let mut fs = setup("write_through_two_fds_has_independent_offsets_shared_size");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd1 = fs.open("a", R | W).unwrap();
-        let fd2 = fs.open("a", R | W).unwrap();
+        let fd1 = fs.open_fd("a", R | W).unwrap();
+        let fd2 = fs.open_fd("a", R | W).unwrap();
 
-        fs.write(fd1, b"12345").unwrap();
+        fs.write_fd(fd1, b"12345").unwrap();
 
         assert_eq!(fs.opened_files[fd1], Some(OpenedFile { inode_id: id, offset: 5, flags: R | W }));
         assert_eq!(fs.opened_files[fd2], Some(OpenedFile { inode_id: id, offset: 0, flags: R | W }));
@@ -1655,12 +1737,12 @@ mod tests{
         let (inodes_before, blocks_before) = counters(&fs);
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         fs.unlink("a").unwrap();
-        fs.write(fd, &vec![1u8; 3 * BLOCK_SIZE]).unwrap();
+        fs.write_fd(fd, &vec![1u8; 3 * BLOCK_SIZE]).unwrap();
         assert_eq!(fs.superblock.free_blocks, blocks_before - 3);
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         assert_eq!(counters(&fs), (inodes_before, blocks_before));
         assert_clean(&mut fs);
     }
@@ -1670,12 +1752,12 @@ mod tests{
         let mut fs = setup("read_returns_written_data");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"Hello").unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"Hello").unwrap();
 
-        fs.seek(fd, 0).unwrap();
+        fs.seek_fd(fd, 0).unwrap();
         let mut buf = [0u8; 5];
-        let n = fs.read(fd, &mut buf).unwrap();
+        let n = fs.read_fd(fd, &mut buf).unwrap();
 
         assert_eq!(n, 5);
         assert_eq!(&buf, b"Hello");
@@ -1687,10 +1769,10 @@ mod tests{
         let mut fs = setup("read_at_eof_returns_zero");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R).unwrap();
+        let fd = fs.open_fd("a", R).unwrap();
         let mut buf = [0u8; 10];
 
-        assert_eq!(fs.read(fd, &mut buf).unwrap(), 0);
+        assert_eq!(fs.read_fd(fd, &mut buf).unwrap(), 0);
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -1699,13 +1781,13 @@ mod tests{
         let mut fs = setup("read_only_descriptor_cannot_write");
 
         fs.create_file("a", 0o644).unwrap();
-        let ro = fs.open("a", R).unwrap();
-        let wo = fs.open("a", W).unwrap();
+        let ro = fs.open_fd("a", R).unwrap();
+        let wo = fs.open_fd("a", W).unwrap();
         let before = counters(&fs);
 
-        assert_eq!(fs.write(ro, b"x"), Err(FsError::EACCES));
+        assert_eq!(fs.write_fd(ro, b"x"), Err(FsError::EACCES));
         let mut buf = [0u8; 1];
-        assert_eq!(fs.read(wo, &mut buf), Err(FsError::EACCES));
+        assert_eq!(fs.read_fd(wo, &mut buf), Err(FsError::EACCES));
 
         assert_eq!(fs.stat_file("a").unwrap().size, 0);
         assert_eq!(counters(&fs), before);
@@ -1719,15 +1801,15 @@ mod tests{
         let mut fs = setup("permissions_are_fixed_at_open_time");
 
         fs.create_file("a", 0o600).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"hi").unwrap();
-        fs.seek(fd, 0).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"hi").unwrap();
+        fs.seek_fd(fd, 0).unwrap();
 
         fs.set_user(USER); 
         let mut buf = [0u8; 2];
-        assert_eq!(fs.read(fd, &mut buf), Ok(2));
+        assert_eq!(fs.read_fd(fd, &mut buf), Ok(2));
         assert_eq!(&buf, b"hi");
-        assert_eq!(fs.open("a", R), Err(FsError::EACCES));
+        assert_eq!(fs.open_fd("a", R), Err(FsError::EACCES));
     }
 
     #[test]
@@ -1736,11 +1818,11 @@ mod tests{
         let mut fs = setup("big_write_does_not_overflow_journal");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         let data = vec![5u8; 100 * BLOCK_SIZE];
 
-        assert_eq!(fs.write(fd, &data).unwrap(), data.len() as u64);
-        fs.close(fd).unwrap();
+        assert_eq!(fs.write_fd(fd, &data).unwrap(), data.len() as u64);
+        fs.close_fd(fd).unwrap();
         assert_clean(&mut fs);
     }
 
@@ -1765,11 +1847,11 @@ mod tests{
         let mut fs = setup("truncate_grow_reads_zeros");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         fs.truncate("a", 2 * BLOCK_SIZE as u64).unwrap();
 
         let mut buf = [0xFFu8; 2 * BLOCK_SIZE];
-        let n = fs.read(fd, &mut buf).unwrap();
+        let n = fs.read_fd(fd, &mut buf).unwrap();
 
         assert_eq!(n, 2 * BLOCK_SIZE as u64);
         assert!(buf.iter().all(|&b| b == 0));
@@ -1781,16 +1863,16 @@ mod tests{
         let mut fs = setup("truncate_grow_keeps_old_data_and_zero_fills");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, "Hello".as_bytes()).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, "Hello".as_bytes()).unwrap();
         let blocks_after_write = fs.superblock.free_blocks;
 
         fs.truncate("a", 3 * BLOCK_SIZE as u64).unwrap();
         assert_eq!(fs.superblock.free_blocks, blocks_after_write);
 
-        fs.seek(fd, 0).unwrap();
+        fs.seek_fd(fd, 0).unwrap();
         let mut buf = [0xFFu8; 3 * BLOCK_SIZE];
-        let n = fs.read(fd, &mut buf).unwrap();
+        let n = fs.read_fd(fd, &mut buf).unwrap();
 
         assert_eq!(n, 3 * BLOCK_SIZE as u64);
         assert_eq!(&buf[..5], b"Hello");
@@ -1803,11 +1885,11 @@ mod tests{
         let mut fs = setup("truncate_shrink_frees_blocks_and_keeps_head");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         let blocks_before = fs.superblock.free_blocks;
 
         let data = [0xAAu8; 3 * BLOCK_SIZE];
-        fs.write(fd, &data).unwrap();
+        fs.write_fd(fd, &data).unwrap();
         assert_eq!(fs.superblock.free_blocks, blocks_before - 3);
 
         let new_size = BLOCK_SIZE + 10;
@@ -1816,9 +1898,9 @@ mod tests{
         assert_eq!(fs.stat_file("a").unwrap().size, new_size as u64);
         assert_eq!(fs.superblock.free_blocks, blocks_before - 2);
 
-        fs.seek(fd, 0).unwrap();
+        fs.seek_fd(fd, 0).unwrap();
         let mut buf = [0u8; 3 * BLOCK_SIZE];
-        let n = fs.read(fd, &mut buf).unwrap();
+        let n = fs.read_fd(fd, &mut buf).unwrap();
 
         assert_eq!(n, new_size as u64);
         assert_eq!(&buf[..new_size], &data[..new_size]);
@@ -1830,10 +1912,10 @@ mod tests{
         let mut fs = setup("truncate_to_zero_frees_all_blocks");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         let blocks_before = fs.superblock.free_blocks;
 
-        fs.write(fd, &vec![7u8; 3 * BLOCK_SIZE]).unwrap();
+        fs.write_fd(fd, &vec![7u8; 3 * BLOCK_SIZE]).unwrap();
         fs.truncate("a", 0).unwrap();
 
         let inode = fs.stat_file("a").unwrap();
@@ -1849,10 +1931,10 @@ mod tests{
         let mut fs = setup("truncate_shrink_frees_indirect_block_too");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
         let blocks_before = fs.superblock.free_blocks;
 
-        fs.write(fd, &[1u8; 20 * BLOCK_SIZE]).unwrap();
+        fs.write_fd(fd, &[1u8; 20 * BLOCK_SIZE]).unwrap();
         assert_eq!(fs.superblock.free_blocks, blocks_before - 21);
 
         fs.truncate("a", 5 * BLOCK_SIZE as u64).unwrap();
@@ -1869,8 +1951,8 @@ mod tests{
         let mut fs = setup("truncate_to_same_size_changes_nothing");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"Hello").unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"Hello").unwrap();
 
         let inode_before = fs.stat_file("a").unwrap();
         let blocks_before = fs.superblock.free_blocks;
@@ -1887,8 +1969,8 @@ mod tests{
         let mut fs = setup("truncate_returns_errors_and_changes_nothing");
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"Hello").unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"Hello").unwrap();
 
         let inode_before = fs.stat_file("a").unwrap();
         let root_before = fs.stat_file(".").unwrap();
@@ -1925,13 +2007,13 @@ mod tests{
         let before = counters(&fs);
 
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, &[3u8; 4 * BLOCK_SIZE]).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, &[3u8; 4 * BLOCK_SIZE]).unwrap();
         fs.truncate("a", 2 * BLOCK_SIZE as u64).unwrap();
         fs.truncate("a", 6 * BLOCK_SIZE as u64).unwrap();
 
         fs.unlink("a").unwrap();
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
 
         assert_eq!(counters(&fs), before);
         assert_clean(&mut fs);
@@ -1943,9 +2025,9 @@ mod tests{
         let before = counters(&fs);
 
         fs.create_file("big", 0o644).unwrap();
-        let fd = fs.open("big", R | W).unwrap();
+        let fd = fs.open_fd("big", R | W).unwrap();
         let blocks = 12 + 1024 + 5;
-        assert_eq!(fs.write(fd, &vec![1u8; blocks * BLOCK_SIZE]).unwrap(), (blocks * BLOCK_SIZE) as u64);
+        assert_eq!(fs.write_fd(fd, &vec![1u8; blocks * BLOCK_SIZE]).unwrap(), (blocks * BLOCK_SIZE) as u64);
         assert_ne!(fs.stat_file("big").unwrap().double_indirect, 0);
         assert_clean(&mut fs);
 
@@ -1953,7 +2035,7 @@ mod tests{
         assert_eq!(fs.stat_file("big").unwrap().double_indirect, 0);
         assert_eq!(counters(&fs), (before.0 - 1, before.1));
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         fs.unlink("big").unwrap();
         assert_eq!(counters(&fs).1, before.1);
         assert_clean(&mut fs);
@@ -2047,8 +2129,8 @@ mod tests{
         fs.symlink("a", "b").unwrap();
         fs.symlink("/nowhere", "dangling").unwrap();
 
-        assert_eq!(fs.open("a", R), Err(FsError::ELOOP));
-        assert_eq!(fs.open("dangling", R), Err(FsError::ENOENT));
+        assert_eq!(fs.open_fd("a", R), Err(FsError::ELOOP));
+        assert_eq!(fs.open_fd("dangling", R), Err(FsError::ENOENT));
         assert_eq!(fs.pool.in_use(), 0);
     }
 
@@ -2375,7 +2457,7 @@ mod tests{
         fs.set_user(USER);
 
         assert_eq!(fs.stat_file("secret/f"), Err(FsError::EACCES));
-        assert_eq!(fs.open("secret/f", R), Err(FsError::EACCES));
+        assert_eq!(fs.open_fd("secret/f", R), Err(FsError::EACCES));
         assert_eq!(fs.truncate("secret/f", 0), Err(FsError::EACCES));
         assert_eq!(fs.create_file("secret/g", 0o644), Err(FsError::EACCES));
         assert_eq!(fs.pool.in_use(), 0);
@@ -2389,12 +2471,12 @@ mod tests{
         fs.set_user(USER);
         fs.create_file("home/f", 0o600).unwrap();
         fs.truncate("home/f", 100).unwrap();
-        let fd = fs.open("home/f", R).unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("home/f", R).unwrap();
+        fs.close_fd(fd).unwrap();
 
         fs.set_user(OTHER);
         assert_eq!(fs.truncate("home/f", 0), Err(FsError::EACCES));
-        assert_eq!(fs.open("home/f", R), Err(FsError::EACCES));
+        assert_eq!(fs.open_fd("home/f", R), Err(FsError::EACCES));
         assert_eq!(fs.stat_file("home/f").unwrap().size, 100);
         assert!(fs.opened_files.iter().all(|f| f.is_none()));
         assert!(fs.opened_inodes.is_empty());
@@ -2428,8 +2510,8 @@ mod tests{
 
         fs.create_file("locked/f", 0o000).unwrap();
         fs.truncate("locked/f", 10).unwrap();
-        let fd = fs.open("locked/f", R | W).unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("locked/f", R | W).unwrap();
+        fs.close_fd(fd).unwrap();
         fs.cd("locked").unwrap();
         assert_eq!(fs.ls("").unwrap().len(), 3);
 
@@ -2482,9 +2564,9 @@ mod tests{
         let mut fs = setup("move_file_in_same_dir");
 
         let id = fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"data").unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"data").unwrap();
+        fs.close_fd(fd).unwrap();
         let before = counters(&fs);
 
         fs.move_file("a", "b").unwrap();
@@ -2650,16 +2732,16 @@ mod tests{
     fn opened_fd_keeps_working_after_move(){
         let mut fs = setup("opened_fd_after_move");
         fs.create_file("a", 0o644).unwrap();
-        let fd = fs.open("a", R | W).unwrap();
-        fs.write(fd, b"hello").unwrap();
+        let fd = fs.open_fd("a", R | W).unwrap();
+        fs.write_fd(fd, b"hello").unwrap();
 
         fs.move_file("a", "b").unwrap();
 
-        fs.seek(fd, 0).unwrap();
+        fs.seek_fd(fd, 0).unwrap();
         let mut buf = [0u8; 5];
-        assert_eq!(fs.read(fd, &mut buf).unwrap(), 5);
+        assert_eq!(fs.read_fd(fd, &mut buf).unwrap(), 5);
         assert_eq!(&buf, b"hello");
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         assert_clean(&mut fs);
     }
 
@@ -2718,9 +2800,9 @@ mod tests{
         let mut fs = setup(name);
         fs.mkdir("d", 0o755).unwrap();
         fs.create_file("d/f", 0o644).unwrap();
-        let fd = fs.open("d/f", R | W).unwrap();
-        fs.write(fd, b"hello").unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("d/f", R | W).unwrap();
+        fs.write_fd(fd, b"hello").unwrap();
+        fs.close_fd(fd).unwrap();
         fs.symlink("/d/f", "sl").unwrap();
         let sb_before = fs.superblock.clone();
         drop(fs.unmount().unwrap());
@@ -2729,11 +2811,11 @@ mod tests{
         assert_eq!(counters(&fs), (sb_before.free_inodes, sb_before.free_blocks));
         assert_eq!(fs.ls("d").unwrap().len(), 3);
 
-        let fd = fs.open("d/f", R).unwrap();
+        let fd = fs.open_fd("d/f", R).unwrap();
         let mut buf = [0u8; 5];
-        assert_eq!(fs.read(fd, &mut buf).unwrap(), 5);
+        assert_eq!(fs.read_fd(fd, &mut buf).unwrap(), 5);
         assert_eq!(&buf, b"hello");
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         assert_clean(&mut fs);
     }
 
@@ -2771,7 +2853,7 @@ mod tests{
         let name = "unmount_with_open_file";
         let mut fs = setup(name);
         fs.create_file("a", 0o644).unwrap();
-        let _fd = fs.open("a", R).unwrap();
+        let _fd = fs.open_fd("a", R).unwrap();
 
         assert!(fs.unmount().is_err());
         assert_eq!(raw_sb(name).clean_unmount, 0);
@@ -2893,11 +2975,11 @@ mod tests{
         let before = counters(&fs);
 
         fs.create_file("big", 0o644).unwrap();
-        let fd = fs.open("big", R | W).unwrap();
+        let fd = fs.open_fd("big", R | W).unwrap();
         let mut left = 12 + 1024 + 2 * 1024 + 5;    
         while left > 0 {
             let n = left.min(256);
-            fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
+            fs.write_fd(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
             left -= n;
         }
         assert_clean(&mut fs);
@@ -2912,7 +2994,7 @@ mod tests{
         assert!(fs.device.tx_id - tx0 >= 2, "очікували кілька транзакцій");
         assert_eq!(counters(&fs), (before.0 - 1, before.1));
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         fs.unlink("big").unwrap();
         assert_eq!(counters(&fs), before);
         assert_clean(&mut fs);
@@ -2923,14 +3005,14 @@ mod tests{
         let mut fs = setup_with("big_unlink", 64 * MIB, None);
         let before = counters(&fs);
         fs.create_file("big", 0o644).unwrap();
-        let fd = fs.open("big", R | W).unwrap();
+        let fd = fs.open_fd("big", R | W).unwrap();
         let mut left = 12 + 1024 + 2 * 1024;
         while left > 0 {
             let n = left.min(256);
-            fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
+            fs.write_fd(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
             left -= n;
         }
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
 
         let tx0 = fs.device.tx_id;
         fs.unlink("big").unwrap();
@@ -2944,22 +3026,22 @@ mod tests{
         let mut fs = setup_with("big_write", 128 * MIB, None);
         let before = counters(&fs);
         fs.create_file("big", 0o644).unwrap();
-        let fd = fs.open("big", R | W).unwrap();
+        let fd = fs.open_fd("big", R | W).unwrap();
 
         let blocks = 12 + 1024 + 13 * 1024;              
         let data: Vec<u8> = (0..blocks * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
 
         let tx0 = fs.device.tx_id;
-        assert_eq!(fs.write(fd, &data).unwrap(), data.len() as u64);
+        assert_eq!(fs.write_fd(fd, &data).unwrap(), data.len() as u64);
         assert!(fs.device.tx_id - tx0 >= 2);
         assert_clean(&mut fs);
 
-        fs.seek(fd, 0).unwrap();
+        fs.seek_fd(fd, 0).unwrap();
         let mut back = vec![0u8; data.len()];
-        assert_eq!(fs.read(fd, &mut back).unwrap(), data.len() as u64);
+        assert_eq!(fs.read_fd(fd, &mut back).unwrap(), data.len() as u64);
         assert!(back == data);
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         fs.unlink("big").unwrap();
         assert_eq!(counters(&fs), before);
     }
@@ -2968,14 +3050,14 @@ mod tests{
     fn unaligned_write_across_chunks_keeps_data() {
         let mut fs = setup("unaligned_chunks");
         fs.create_file("f", 0o644).unwrap();
-        let fd = fs.open("f", R | W).unwrap();
-        fs.seek(fd, 100).unwrap();
+        let fd = fs.open_fd("f", R | W).unwrap();
+        fs.seek_fd(fd, 100).unwrap();
         let data: Vec<u8> = (0..(200 * BLOCK_SIZE + 77)).map(|i| (i % 253) as u8).collect();
-        assert_eq!(fs.write(fd, &data).unwrap(), data.len() as u64);
+        assert_eq!(fs.write_fd(fd, &data).unwrap(), data.len() as u64);
 
-        fs.seek(fd, 100).unwrap();
+        fs.seek_fd(fd, 100).unwrap();
         let mut back = vec![0u8; data.len()];
-        fs.read(fd, &mut back).unwrap();
+        fs.read_fd(fd, &mut back).unwrap();
         assert!(back == data);
         assert_clean(&mut fs);
     }
@@ -2997,14 +3079,14 @@ mod tests{
     fn memory_budget_holds_after_heavy_ops() {
         let mut fs = setup_with("mem_budget", 64 * MIB, None);
         fs.create_file("big", 0o644).unwrap();
-        let fd = fs.open("big", R | W).unwrap();
+        let fd = fs.open_fd("big", R | W).unwrap();
         let mut left = 12 + 1024 + 1024 + 5;
         while left > 0 {
             let n = left.min(256);
-            fs.write(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
+            fs.write_fd(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
             left -= n;
         }
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         fs.unlink("big").unwrap();
 
         assert_eq!(fs.pool.in_use(), 0);
@@ -3012,5 +3094,147 @@ mod tests{
         assert!(fs.pool.peak_bytes() <= MEMORY_BUDGET);
         assert_eq!(fs.pool.allocated_bytes(), MEMORY_BUDGET);
         println!("peak pool buffers: {}", fs.pool.peak_in_use());
+    }
+
+    #[test]
+    fn path_write_then_read_roundtrip(){
+        let mut fs = setup("path_rw_roundtrip");
+        fs.create_file("f", 0o644).unwrap();
+
+        assert_eq!(fs.write("f", 0, b"hello").unwrap(), 5);
+        assert_eq!(fs.read("f", 0, 5).unwrap(), b"hello".to_vec());
+        assert_eq!(fs.read("f", 1, 3).unwrap(), b"ell".to_vec());
+        assert_eq!(fs.stat_file("f").unwrap().size, 5);
+
+        assert!(fs.opened_files.is_empty());
+        assert!(fs.opened_inodes.is_empty());
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn path_write_overwrites_in_middle_and_keeps_rest(){
+        let mut fs = setup("path_write_middle");
+        fs.create_file("f", 0o644).unwrap();
+        fs.write("f", 0, b"abcdef").unwrap();
+        fs.write("f", 2, b"XY").unwrap();
+
+        assert_eq!(fs.read("f", 0, 6).unwrap(), b"abXYef".to_vec());
+        assert_eq!(fs.stat_file("f").unwrap().size, 6);
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn path_read_is_cut_at_eof_and_empty_past_it(){
+        let mut fs = setup("path_read_eof");
+        fs.create_file("f", 0o644).unwrap();
+        fs.write("f", 0, b"abc").unwrap();
+
+        assert_eq!(fs.read("f", 0, 100).unwrap(), b"abc".to_vec());
+        assert_eq!(fs.read("f", 3, 10).unwrap(), Vec::<u8>::new());
+        assert_eq!(fs.read("f", 1000, 10).unwrap(), Vec::<u8>::new());
+        assert_eq!(fs.read("f", 0, 0).unwrap(), Vec::<u8>::new());
+        assert_eq!(fs.read("f", 0, usize::MAX).unwrap(), b"abc".to_vec());
+        assert_eq!(fs.pool.in_use(), 0);
+    }
+
+    #[test]
+    fn path_write_past_eof_leaves_zero_hole(){
+        let mut fs = setup("path_write_hole");
+        fs.create_file("f", 0o644).unwrap();
+        let off = (3 * BLOCK_SIZE) as u64;
+
+        assert_eq!(fs.write("f", off, b"x").unwrap(), 1);
+        assert_eq!(fs.stat_file("f").unwrap().size, off + 1);
+        assert_eq!(fs.read("f", 0, 16).unwrap(), vec![0u8; 16]);
+        assert_eq!(fs.read("f", off, 4).unwrap(), b"x".to_vec());
+        assert_eq!(fs.pool.in_use(), 0);
+    }
+
+    #[test]
+    fn path_write_and_read_across_several_chunks(){
+        let mut fs = setup_with("path_rw_chunks", 8 * MIB, None);
+        fs.create_file("f", 0o644).unwrap();
+        let data: Vec<u8> = (0..70 * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+
+        assert_eq!(fs.write("f", 100, &data).unwrap(), data.len() as u64);
+        assert_eq!(fs.read("f", 100, data.len()).unwrap(), data);
+        assert_eq!(fs.stat_file("f").unwrap().size, 100 + data.len() as u64);
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn path_write_and_read_return_errors_and_change_nothing(){
+        let mut fs = setup("path_rw_errors");
+        fs.mkdir("d", 0o755).unwrap();
+        fs.create_file("f", 0o644).unwrap();
+        let before = counters(&fs);
+
+        assert_eq!(fs.write("nope", 0, b"x"), Err(FsError::ENOENT));
+        assert_eq!(fs.read("nope", 0, 1), Err(FsError::ENOENT));
+        assert_eq!(fs.write("d", 0, b"x"), Err(FsError::EISDIR));
+        assert_eq!(fs.read("d", 0, 1), Err(FsError::EISDIR));
+        assert_eq!(fs.write("f/x", 0, b"x"), Err(FsError::ENOTDIR));
+        assert_eq!(fs.write("f", u64::MAX, b"x"), Err(FsError::EFBIG));
+        assert_eq!(fs.read("f", u64::MAX, 1), Err(FsError::EFBIG));
+
+        assert_eq!(fs.stat_file("f").unwrap().size, 0);
+        assert_eq!(counters(&fs), before);
+        assert_clean(&mut fs);
+    }
+
+    #[test]
+    fn path_write_and_read_check_permissions_on_every_call(){
+        let mut fs = setup("path_rw_perms");
+        fs.mkdir("home", 0o777).unwrap();
+
+        fs.set_user(USER);
+        fs.create_file("home/rw", 0o600).unwrap();
+        fs.create_file("home/ro", 0o444).unwrap();
+        fs.write("home/rw", 0, b"secret").unwrap();
+        assert_eq!(fs.write("home/ro", 0, b"x"), Err(FsError::EACCES));
+        assert_eq!(fs.read("home/ro", 0, 1).unwrap(), Vec::<u8>::new());
+
+        fs.set_user(OTHER);
+        assert_eq!(fs.read("home/rw", 0, 6), Err(FsError::EACCES));
+        assert_eq!(fs.write("home/rw", 0, b"x"), Err(FsError::EACCES));
+        assert_eq!(fs.write("home/ro", 0, b"x"), Err(FsError::EACCES));
+
+        fs.set_user(USER);
+        assert_eq!(fs.read("home/rw", 0, 6).unwrap(), b"secret".to_vec());
+        assert_eq!(fs.pool.in_use(), 0);
+    }
+
+    #[test]
+    fn path_write_to_full_disk_is_partial_then_enospc(){
+        let mut fs = setup_with("path_write_full_disk", 2 * MIB, Some(32));
+        fs.create_file("a", 0o644).unwrap();
+        fs.write("a", 0, b"old").unwrap();
+
+        let huge = vec![0u8; 500 * BLOCK_SIZE];
+        let written = fs.write("a", 3, &huge).unwrap();
+
+        assert!(written > 0 && written < huge.len() as u64);
+        assert_eq!(fs.stat_file("a").unwrap().size, 3 + written);
+        assert_eq!(fs.superblock.free_blocks, 0);
+        assert_eq!(fs.write("a", 3 + written, b"x"), Err(FsError::ENOSPC));
+        assert_eq!(fs.stat_file("a").unwrap().size, 3 + written);
+        assert_eq!(fs.pool.in_use(), 0);
+    }
+
+    #[test]
+    fn rename_keeps_data_and_returns_errors(){
+        let mut fs = setup("rename_basic");
+        fs.create_file("a", 0o644).unwrap();
+        fs.write("a", 0, b"data").unwrap();
+
+        fs.rename("a", "b").unwrap();
+        assert_eq!(fs.stat_file("a"), Err(FsError::ENOENT));
+        assert_eq!(fs.read("b", 0, 4).unwrap(), b"data".to_vec());
+
+        assert_eq!(fs.rename("nope", "c"), Err(FsError::ENOENT));
+        fs.create_file("c", 0o644).unwrap();
+        assert_eq!(fs.rename("b", "c"), Err(FsError::EEXIST));
+        assert_eq!(fs.read("b", 0, 4).unwrap(), b"data".to_vec());
+        assert_clean(&mut fs);
     }
 }

@@ -163,10 +163,10 @@ pub fn inode(id: u32) -> Inode
                 let st = fs.stat_file(&path).unwrap();
                 let mut sum = 0u64;
                 if st.inode_type == Type::File {
-                    let fd = fs.open(&path, R).unwrap();
+                    let fd = fs.open_fd(&path, R).unwrap();
                     let mut data = vec![0u8; st.size as usize];
-                    assert_eq!(fs.read(fd, &mut data).unwrap(), st.size);
-                    fs.close(fd).unwrap();
+                    assert_eq!(fs.read_fd(fd, &mut data).unwrap(), st.size);
+                    fs.close_fd(fd).unwrap();
                     sum = fnv_update(fnv_init(), &data);
                 }
                 out.push_str(&format!(

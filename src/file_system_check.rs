@@ -218,10 +218,10 @@ mod tests {
     }
 
     fn write_data(fs: &mut Fs<FileDevice>, path: &str, data: &[u8]) {
-        let fd = fs.open(path, R | W).unwrap();
-        let n = fs.write(fd, data).unwrap();
+        let fd = fs.open_fd(path, R | W).unwrap();
+        let n = fs.write_fd(fd, data).unwrap();
         assert_eq!(n, data.len() as u64);
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
     }
 
     fn flip_bit<D: RawDevice>(device: &mut D, bitmap_start: u32, bit_index: usize) {
@@ -270,10 +270,10 @@ mod tests {
         fs.truncate("trunc", 10 * BLOCK_SIZE as u64).unwrap();
 
         fs.create_file("seek", 0o644).unwrap();
-        let fd = fs.open("seek", R | W).unwrap();
-        fs.seek(fd, 5 * BLOCK_SIZE as u64).unwrap();
-        fs.write(fd, b"x").unwrap();
-        fs.close(fd).unwrap();
+        let fd = fs.open_fd("seek", R | W).unwrap();
+        fs.seek_fd(fd, 5 * BLOCK_SIZE as u64).unwrap();
+        fs.write_fd(fd, b"x").unwrap();
+        fs.close_fd(fd).unwrap();
 
         assert_clean(&mut fs);
     }
@@ -308,11 +308,11 @@ mod tests {
     fn open_unlinked_file_is_reported_until_closed() {
         let mut fs = new_fs("fsck_open_unlinked");
         fs.create_file("f", 0o644).unwrap();
-        let fd = fs.open("f", R).unwrap();
+        let fd = fs.open_fd("f", R).unwrap();
         fs.unlink("f").unwrap();
         assert!(has(&run(&mut fs), "unreachable"));
 
-        fs.close(fd).unwrap();
+        fs.close_fd(fd).unwrap();
         assert_clean(&mut fs);
     }
 
