@@ -84,7 +84,9 @@ pub fn inode(id: u32) -> Inode
         ctime: 987654321, 
         direct, 
         single_indirect: 0, 
-        double_indirect: 0 
+        double_indirect: 0,
+        triple_indirect: 0,
+        orphan_next: 0,
     }
 }
 

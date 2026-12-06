@@ -1839,17 +1839,17 @@ fn failed_operation_restores_superblock_in_memory_and_leaves_disk_clean(){
 }
 
 #[test]
-fn journal_slot_is_cleared_after_operation(){
-    let mut fs = setup("journal_slot_is_cleared");
+fn journal_log_is_drained_by_sync(){
+    let mut fs = setup("journal_log_is_drained");
     let tx0 = fs.device.tx_id;
     fs.mkdir("d", 0o755).unwrap();
     fs.create_file("d/f", 0o644).unwrap();
-
-    let js = fs.superblock.journal_start;
-    let mut b = [0xFFu8; BLOCK_SIZE];
-    fs.device.inner.read(commit_block(js), &mut b).unwrap();
-    assert_eq!(b, [0u8; BLOCK_SIZE]);
     assert_eq!(fs.device.tx_id, tx0 + 2);
+    assert!(fs.device.pending_blocks() > 0);
+
+    fs.sync().unwrap();
+    assert_eq!(fs.device.pending_blocks(), 0);
+    assert_clean(&mut fs);
 }
 
 #[test]
@@ -2507,5 +2507,512 @@ fn rename_keeps_data_and_returns_errors(){
     fs.create_file("c", 0o644).unwrap();
     assert_eq!(fs.rename("b", "c"), Err(FsError::EEXIST));
     assert_eq!(fs.read("b", 0, 4).unwrap(), b"data".to_vec());
+    assert_clean(&mut fs);
+}
+
+fn write_all(fs: &mut Fs<FileDevice>, path: &str, data: &[u8]) {
+    assert_eq!(fs.write(path, 0, data).unwrap(), data.len() as u64);
+}
+
+#[test]
+fn rename_replace_file_over_file_replaces_and_frees_victim() {
+    let mut fs = setup("rr_file_file");
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    write_all(&mut fs, "a", b"AAAA");
+    write_all(&mut fs, "b", &vec![9u8; 3 * BLOCK_SIZE]);
+    let victim = fs.stat_file("b").unwrap().id;
+    let (inodes_before, blocks_before) = counters(&fs);
+
+    fs.rename_replace("a", "b").unwrap();
+
+    assert_eq!(fs.stat_file("a"), Err(FsError::ENOENT));
+    assert_eq!(fs.read("b", 0, 10).unwrap(), b"AAAA");
+    assert_ne!(fs.stat_file("b").unwrap().id, victim);
+    let (inodes_after, blocks_after) = counters(&fs);
+    assert_eq!(inodes_after, inodes_before + 1);
+    assert_eq!(blocks_after, blocks_before + 3);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_without_target_works_like_rename() {
+    let mut fs = setup("rr_plain");
+    fs.create_file("a", 0o644).unwrap();
+    fs.rename_replace("a", "b").unwrap();
+    assert_eq!(fs.stat_file("a"), Err(FsError::ENOENT));
+    assert!(fs.stat_file("b").is_ok());
+    assert_eq!(fs.rename_replace("nope", "c"), Err(FsError::ENOENT));
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_same_inode_is_noop() {
+    let mut fs = setup("rr_same_inode");
+    fs.create_file("a", 0o644).unwrap();
+    fs.link("a", "b").unwrap();
+    let counters_before = counters(&fs);
+
+    fs.rename_replace("a", "b").unwrap();
+    fs.rename_replace("a", "a").unwrap();
+
+    assert!(fs.stat_file("a").is_ok());
+    assert!(fs.stat_file("b").is_ok());
+    assert_eq!(fs.stat_file("a").unwrap().nlink, 2);
+    assert_eq!(counters(&fs), counters_before);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_victim_with_other_name_survives() {
+    let mut fs = setup("rr_victim_linked");
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    write_all(&mut fs, "b", b"keep");
+    fs.link("b", "b2").unwrap();
+
+    fs.rename_replace("a", "b").unwrap();
+
+    assert_eq!(fs.read("b2", 0, 10).unwrap(), b"keep");
+    assert_eq!(fs.stat_file("b2").unwrap().nlink, 1);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_opened_victim_is_freed_on_close() {
+    let mut fs = setup("rr_victim_open");
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    write_all(&mut fs, "b", &vec![1u8; 2 * BLOCK_SIZE]);
+    let fd = fs.open_fd("b", R).unwrap();
+    let blocks_before = fs.superblock.free_blocks;
+
+    fs.rename_replace("a", "b").unwrap();
+    assert_eq!(fs.superblock.free_blocks, blocks_before);
+    let mut buf = [0u8; 4];
+    assert_eq!(fs.read_fd(fd, &mut buf).unwrap(), 4);
+    assert_eq!(buf, [1u8; 4]);
+
+    fs.close_fd(fd).unwrap();
+    assert_eq!(fs.superblock.free_blocks, blocks_before + 2);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_big_victim_is_freed_in_chunks() {
+    let mut fs = setup("rr_big_victim");
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    let free_before_victim = fs.superblock.free_blocks;
+    write_all(&mut fs, "b", &vec![3u8; 150 * BLOCK_SIZE]);
+    assert!(fs.superblock.free_blocks < free_before_victim - 150);
+
+    fs.rename_replace("a", "b").unwrap();
+
+    assert_eq!(fs.superblock.free_blocks, free_before_victim);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_dir_over_empty_dir_across_parents() {
+    let mut fs = setup("rr_dir_dir");
+    fs.mkdir("p", 0o755).unwrap();
+    fs.mkdir("q", 0o755).unwrap();
+    fs.mkdir("p/d", 0o755).unwrap();
+    fs.create_file("p/d/f", 0o644).unwrap();
+    fs.mkdir("q/e", 0o755).unwrap();
+    let moved = fs.stat_file("p/d").unwrap().id;
+    let (inodes_before, _) = counters(&fs);
+
+    fs.rename_replace("p/d", "q/e").unwrap();
+
+    assert_eq!(fs.stat_file("q/e").unwrap().id, moved);
+    assert_eq!(fs.stat_file("p/d"), Err(FsError::ENOENT));
+    assert!(fs.stat_file("q/e/f").is_ok());
+    assert_eq!(fs.stat_file("p").unwrap().nlink, 2);
+    assert_eq!(fs.stat_file("q").unwrap().nlink, 3);
+    assert_eq!(counters(&fs).0, inodes_before + 1);
+    assert_eq!(fs.stat_file("q/e/..").unwrap().id, fs.stat_file("q").unwrap().id);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_dir_over_empty_dir_in_same_parent() {
+    let mut fs = setup("rr_dir_dir_same");
+    fs.mkdir("d", 0o755).unwrap();
+    fs.mkdir("e", 0o755).unwrap();
+    assert_eq!(fs.stat_file("/").unwrap().nlink, 4);
+
+    fs.rename_replace("d", "e").unwrap();
+
+    assert_eq!(fs.stat_file("/").unwrap().nlink, 3);
+    assert_eq!(fs.stat_file("d"), Err(FsError::ENOENT));
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_type_and_emptiness_errors_change_nothing() {
+    let mut fs = setup("rr_errors");
+    fs.mkdir("d", 0o755).unwrap();
+    fs.mkdir("full", 0o755).unwrap();
+    fs.create_file("full/x", 0o644).unwrap();
+    fs.create_file("f", 0o644).unwrap();
+    let counters_before = counters(&fs);
+    let root_before = fs.ls("/").unwrap();
+
+    assert_eq!(fs.rename_replace("d", "full"), Err(FsError::ENOTEMPTY));
+    assert_eq!(fs.rename_replace("f", "d"), Err(FsError::EISDIR));
+    assert_eq!(fs.rename_replace("d", "f"), Err(FsError::ENOTDIR));
+    assert_eq!(fs.rename_replace("d", "d/sub"), Err(FsError::EINVAL));
+    assert_eq!(fs.rename_replace("d", "."), Err(FsError::EINVAL));
+
+    assert_eq!(counters(&fs), counters_before);
+    assert_eq!(fs.ls("/").unwrap(), root_before);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_replace_cwd_victim_is_rejected_and_rights_are_checked() {
+    let mut fs = setup("rr_cwd_rights");
+    fs.mkdir("d", 0o755).unwrap();
+    fs.mkdir("e", 0o755).unwrap();
+    fs.cd("e").unwrap();
+    assert_eq!(fs.rename_replace("/d", "/e"), Err(FsError::EINVAL));
+    fs.cd("/").unwrap();
+
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    fs.chmod("/", 0o755).unwrap();
+    fs.set_user(USER);
+    assert_eq!(fs.rename_replace("a", "b"), Err(FsError::EACCES));
+    fs.set_user(ROOT_USER);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn rename_still_refuses_to_overwrite() {
+    let mut fs = setup("rr_old_rename");
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    assert_eq!(fs.rename("a", "b"), Err(FsError::EEXIST));
+    assert_eq!(fs.move_file("a", "b"), Err(FsError::EEXIST));
+}
+
+#[test]
+fn chmod_changes_mode_for_owner_and_root_only() {
+    let mut fs = setup("chmod_basic");
+    fs.chmod("/", 0o777).unwrap();
+    fs.set_user(USER);
+    fs.create_file("f", 0o600).unwrap();
+
+    fs.chmod("f", 0o644).unwrap();
+    assert_eq!(fs.stat_file("f").unwrap().mode, 0o644);
+    assert_eq!(fs.chmod("f", 0o1000), Err(FsError::EINVAL));
+    assert_eq!(fs.chmod("nope", 0o644), Err(FsError::ENOENT));
+
+    fs.set_user(OTHER);
+    assert_eq!(fs.chmod("f", 0o777), Err(FsError::EPERM));
+    assert_eq!(fs.stat_file("f").unwrap().mode, 0o644);
+
+    fs.set_user(ROOT_USER);
+    fs.chmod("f", 0o400).unwrap();
+    assert_eq!(fs.stat_file("f").unwrap().mode, 0o400);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn chmod_takes_effect_on_next_access_check() {
+    let mut fs = setup("chmod_effect");
+    fs.chmod("/", 0o777).unwrap();
+    fs.set_user(USER);
+    fs.create_file("f", 0o600).unwrap();
+    fs.set_user(OTHER);
+    assert_eq!(fs.open_fd("f", R), Err(FsError::EACCES));
+    fs.set_user(USER);
+    fs.chmod("f", 0o604).unwrap();
+    fs.set_user(OTHER);
+    let fd = fs.open_fd("f", R).unwrap();
+    fs.close_fd(fd).unwrap();
+}
+
+#[test]
+fn chown_is_root_only_and_changes_access_class() {
+    let mut fs = setup("chown_basic");
+    fs.chmod("/", 0o777).unwrap();
+    fs.create_file("f", 0o600).unwrap();
+
+    fs.chown("f", 1000, 1000).unwrap();
+    let inode = fs.stat_file("f").unwrap();
+    assert_eq!((inode.uid, inode.gid), (1000, 1000));
+
+    fs.set_user(USER);
+    assert_eq!(fs.chown("f", 2000, 2000), Err(FsError::EPERM));
+    assert!(fs.open_fd("f", R).is_ok());
+    fs.set_user(ROOT_USER);
+    assert_eq!(fs.chown("nope", 1, 1), Err(FsError::ENOENT));
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn utimes_sets_mtime_for_owner_and_root_only() {
+    let mut fs = setup("utimes_basic");
+    fs.chmod("/", 0o777).unwrap();
+    fs.set_user(USER);
+    fs.create_file("f", 0o644).unwrap();
+
+    fs.utimes("f", 123_456).unwrap();
+    assert_eq!(fs.stat_file("f").unwrap().mtime, 123_456);
+
+    fs.set_user(OTHER);
+    assert_eq!(fs.utimes("f", 1), Err(FsError::EPERM));
+    assert_eq!(fs.stat_file("f").unwrap().mtime, 123_456);
+    fs.set_user(ROOT_USER);
+    fs.utimes("f", 7).unwrap();
+    assert_eq!(fs.stat_file("f").unwrap().mtime, 7);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn readlink_returns_target_without_following_it() {
+    let mut fs = setup("readlink_basic");
+    fs.create_file("f", 0o644).unwrap();
+    fs.symlink("/does/not/exist", "dangling").unwrap();
+    fs.symlink("f", "to_f").unwrap();
+    fs.symlink("to_f", "chain").unwrap();
+
+    assert_eq!(fs.readlink("dangling").unwrap(), "/does/not/exist");
+    assert_eq!(fs.readlink("chain").unwrap(), "to_f");
+    assert_eq!(fs.readlink("f"), Err(FsError::EINVAL));
+    assert_eq!(fs.readlink("/"), Err(FsError::EINVAL));
+    assert_eq!(fs.readlink("nope"), Err(FsError::ENOENT));
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn append_flag_writes_at_end_regardless_of_offset() {
+    use file_system_project::fs::APPEND;
+    let mut fs = setup("append_flag");
+    fs.create_file("f", 0o644).unwrap();
+    write_all(&mut fs, "f", b"hello");
+
+    let fd = fs.open_fd("f", W | APPEND).unwrap();
+    fs.seek_fd(fd, 0).unwrap();
+    assert_eq!(fs.write_fd(fd, b" world").unwrap(), 6);
+    fs.seek_fd(fd, 2).unwrap();
+    assert_eq!(fs.write_fd(fd, b"!").unwrap(), 1);
+    fs.close_fd(fd).unwrap();
+
+    assert_eq!(fs.read("f", 0, 100).unwrap(), b"hello world!");
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn append_flag_is_seen_by_two_descriptors_and_validated() {
+    use file_system_project::fs::APPEND;
+    let mut fs = setup("append_two_fds");
+    fs.create_file("f", 0o644).unwrap();
+
+    let a = fs.open_fd("f", W | APPEND).unwrap();
+    let b = fs.open_fd("f", W | APPEND).unwrap();
+    fs.write_fd(a, b"aa").unwrap();
+    fs.write_fd(b, b"bb").unwrap();
+    fs.write_fd(a, b"cc").unwrap();
+    assert_eq!(fs.read("f", 0, 10).unwrap(), b"aabbcc");
+    fs.close_fd(a).unwrap();
+    fs.close_fd(b).unwrap();
+
+    assert_eq!(fs.open_fd("f", R | APPEND), Err(FsError::EINVAL));
+    assert_eq!(fs.open_fd("f", APPEND), Err(FsError::EINVAL));
+    assert_eq!(fs.open_fd("f", W | 16), Err(FsError::EINVAL));
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn file_in_triple_indirect_zone_roundtrips_and_is_freed() {
+    use file_system_project::indirection::DOUBLE_INDIRECT_END;
+    let mut fs = setup("triple_zone_file");
+    fs.create_file("big", 0o644).unwrap();
+    let free_before = fs.superblock.free_blocks;
+    let offset = DOUBLE_INDIRECT_END as u64 * BLOCK_SIZE as u64 + 100;
+
+    assert_eq!(fs.write("big", offset, b"hello").unwrap(), 5);
+
+    let inode = fs.stat_file("big").unwrap();
+    assert_ne!(inode.triple_indirect, 0);
+    assert_eq!(inode.size, offset + 5);
+    assert_eq!(fs.read("big", offset, 5).unwrap(), b"hello");
+    assert_eq!(fs.read("big", 0, 8).unwrap(), vec![0u8; 8]);
+    assert_eq!(fs.read("big", offset - 3, 8).unwrap(), b"\0\0\0hello");
+    assert_eq!(fs.superblock.free_blocks, free_before - 4);
+    assert_clean(&mut fs);
+
+    fs.truncate("big", 0).unwrap();
+    assert_eq!(fs.superblock.free_blocks, free_before);
+    assert_eq!(fs.stat_file("big").unwrap().triple_indirect, 0);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn unlink_of_huge_sparse_file_is_fast_and_frees_everything() {
+    use file_system_project::indirection::DOUBLE_INDIRECT_END;
+    let mut fs = setup("triple_zone_unlink");
+    let free_before = counters(&fs);
+    fs.create_file("big", 0o644).unwrap();
+    fs.write("big", 5, b"head").unwrap();
+    fs.write("big", DOUBLE_INDIRECT_END as u64 * BLOCK_SIZE as u64 * 2, b"tail").unwrap();
+
+    let started = std::time::Instant::now();
+    fs.unlink("big").unwrap();
+    assert!(started.elapsed().as_secs() < 10, "unlink sparse file took {:?}", started.elapsed());
+
+    assert_eq!(counters(&fs), free_before);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn partial_truncate_of_sparse_file_keeps_head_and_zero_fills() {
+    use file_system_project::indirection::DOUBLE_INDIRECT_END;
+    let mut fs = setup("triple_zone_trunc");
+    fs.create_file("f", 0o644).unwrap();
+    fs.write("f", 0, b"head").unwrap();
+    let far = DOUBLE_INDIRECT_END as u64 * BLOCK_SIZE as u64 + 10;
+    fs.write("f", far, b"tail").unwrap();
+
+    fs.truncate("f", 2 * BLOCK_SIZE as u64).unwrap();
+
+    let inode = fs.stat_file("f").unwrap();
+    assert_eq!(inode.size, 2 * BLOCK_SIZE as u64);
+    assert_eq!(inode.triple_indirect, 0);
+    assert_eq!(fs.read("f", 0, 4).unwrap(), b"head");
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn max_file_size_is_about_4_tib_and_one_byte_more_is_efbig() {
+    use file_system_project::indirection::MAX_BLOCKS;
+    let mut fs = setup("max_file_size");
+    fs.create_file("f", 0o644).unwrap();
+    let max = MAX_BLOCKS as u64 * BLOCK_SIZE as u64;
+    assert!(max > 4_000_000_000_000);
+
+    assert_eq!(fs.write("f", max - 3, b"abc").unwrap(), 3);
+    assert_eq!(fs.write("f", max - 3, b"abcd"), Err(FsError::EFBIG));
+    assert_eq!(fs.write("f", max, b"x"), Err(FsError::EFBIG));
+    assert_eq!(fs.read("f", max - 3, 10).unwrap(), b"abc");
+    assert_clean(&mut fs);
+    fs.unlink("f").unwrap();
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn orphan_list_is_lifo_and_removal_works_from_head_middle_and_tail() {
+    let mut fs = setup("orphan_order");
+    let mut fds = Vec::new();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        fs.create_file(name, 0o644).unwrap();
+        ids.push(fs.stat_file(name).unwrap().id);
+        fds.push(fs.open_fd(name, R).unwrap());
+    }
+    for name in ["a", "b", "c"] {
+        fs.unlink(name).unwrap();
+    }
+
+    assert_eq!(fs.superblock.orphan_head, ids[2]);
+    assert_eq!(inode_table::read(ids[2], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, ids[1]);
+    assert_eq!(inode_table::read(ids[1], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, ids[0]);
+    assert_eq!(inode_table::read(ids[0], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, 0);
+    assert_clean(&mut fs);
+
+    fs.close_fd(fds[1]).unwrap();
+    assert_clean(&mut fs);
+
+    fs.close_fd(fds[0]).unwrap();
+    assert_eq!(inode_table::read(ids[2], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, 0);
+    assert_clean(&mut fs);
+
+    fs.close_fd(fds[2]).unwrap();
+    assert_eq!(fs.superblock.orphan_head, 0);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn small_unlinked_closed_file_never_touches_orphan_list() {
+    let mut fs = setup("orphan_not_used");
+    fs.create_file("a", 0o644).unwrap();
+    fs.write("a", 0, &vec![1u8; 3 * BLOCK_SIZE]).unwrap();
+    let sb_before = fs.superblock.orphan_head;
+    fs.unlink("a").unwrap();
+    assert_eq!(fs.superblock.orphan_head, sb_before);
+    assert_eq!(fs.superblock.orphan_head, 0);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn crash_with_open_unlinked_file_is_cleaned_at_mount() {
+    let name = "orphan_crash_open";
+    let mut fs = setup(name);
+    let counters_empty = counters(&fs);
+    fs.create_file("a", 0o644).unwrap();
+    fs.write("a", 0, &vec![7u8; 20 * BLOCK_SIZE]).unwrap();
+    let _fd = fs.open_fd("a", R).unwrap();
+    fs.unlink("a").unwrap();
+    assert_ne!(counters(&fs), counters_empty);
+    drop(fs);
+
+    let mut fs = remount(name).unwrap();
+    assert_eq!(fs.superblock.orphan_head, 0);
+    assert_eq!(counters(&fs), counters_empty);
+    assert_eq!(fs.ls("").unwrap().len(), 2);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn crash_with_several_orphans_including_a_big_one_frees_all() {
+    let name = "orphan_crash_many";
+    let mut fs = setup(name);
+    let counters_empty = counters(&fs);
+    fs.mkdir("d", 0o755).unwrap();
+    for (n, blocks) in [("small", 2usize), ("big", 150), ("mid", 30)] {
+        let path = format!("d/{n}");
+        fs.create_file(&path, 0o644).unwrap();
+        fs.write(&path, 0, &vec![1u8; blocks * BLOCK_SIZE]).unwrap();
+    }
+    let _fds: Vec<usize> = ["small", "big", "mid"].iter().map(|n| fs.open_fd(&format!("d/{n}"), R).unwrap()).collect();
+    for n in ["small", "big", "mid"] {
+        fs.unlink(&format!("d/{n}")).unwrap();
+    }
+    fs.rmdir("d").unwrap();
+    drop(fs);
+
+    let mut fs = remount(name).unwrap();
+    assert_eq!(fs.superblock.orphan_head, 0);
+    assert_eq!(counters(&fs), counters_empty);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn mount_rejects_orphan_head_out_of_range() {
+    assert_rejected("mount_bad_orphan_head", |sb| sb.orphan_head = sb.total_inodes + 1);
+}
+
+#[test]
+fn rename_replace_over_open_file_puts_victim_on_orphan_list() {
+    let name = "orphan_rename_victim";
+    let mut fs = setup(name);
+    let counters_empty = counters(&fs);
+    fs.create_file("a", 0o644).unwrap();
+    fs.create_file("b", 0o644).unwrap();
+    let victim = fs.stat_file("b").unwrap().id;
+    let _fd = fs.open_fd("b", R).unwrap();
+
+    fs.rename_replace("a", "b").unwrap();
+    assert_eq!(fs.superblock.orphan_head, victim);
+    assert_clean(&mut fs);
+    drop(fs);
+
+    let mut fs = remount(name).unwrap();
+    assert_eq!(fs.superblock.orphan_head, 0);
+    assert_eq!(counters(&fs).0, counters_empty.0 - 1);
     assert_clean(&mut fs);
 }

@@ -200,7 +200,7 @@ mod tests{
 
     #[test]
     fn add_entry_writes_changes_to_disk() {
-        let (mut device, pool, mut superblock) = full_image("new_entry_correctly_created", 4 *MIB);
+        let (mut device, pool, mut superblock) = full_image("add_entry_writes_changes_to_disk", 4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();

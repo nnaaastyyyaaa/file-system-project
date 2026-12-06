@@ -1,6 +1,6 @@
 use std::{collections::{HashMap, HashSet, VecDeque}};
 
-use crate::{bitmap::{BITS_PER_BLOCK, count_zero_bits, get_bit}, codec::get_u32, directory, error::{FsError, FsResult}, indirection::POINTERS_PER_BLOCK, inode::Type, inode_table,mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{bitmap::{BITS_PER_BLOCK, count_zero_bits, get_bit}, codec::get_u32, directory, error::{FsError, FsResult}, indirection::{BlockRole, walk_blocks}, inode::Type, inode_table,mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 
 fn check_logical(problems: &mut Vec<String>, inode_id: u32, block: u32, logical: u64, max_blocks: u64) {
     if logical >= max_blocks {
@@ -8,6 +8,22 @@ fn check_logical(problems: &mut Vec<String>, inode_id: u32, block: u32, logical:
             "inode {}: block {} (logical index {}) lies beyond size", inode_id, block, logical
         ));
     }
+}
+
+fn claim_blocks<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &Superblock, inode: &crate::inode::Inode, owners: &mut HashMap<u32, u32>, problems: &mut Vec<String>) -> FsResult<()> {
+    let max_blocks = inode.size.div_ceil(BLOCK_SIZE as u64);
+    let mut owned: Vec<(u32, BlockRole)> = Vec::new();
+    walk_blocks(device, pool, inode, &(superblock.data_table_start..superblock.total_blocks), &mut |block, role| owned.push((block, role)))?;
+    for (block, role) in owned {
+        if owners.contains_key(&block) {
+            problems.push(format!("block {} has already belonged to another inode", block));
+        }
+        owners.insert(block, inode.id);
+        if let BlockRole::Data(logical) = role {
+            check_logical(problems, inode.id, block, logical, max_blocks);
+        }
+    }
+    Ok(())
 }
 
 pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &BufferPooll) -> FsResult<Vec<String>>{
@@ -35,73 +51,7 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
             }
         }
 
-        for n in 0..12 {
-            if curr_inode.direct[n] == 0{
-                continue;
-            }
-
-            if inode_blocks.contains_key(&curr_inode.direct[n]) {
-                problems.push(format!("block {} has already belonged to another inode", &curr_inode.direct[n]));
-            }
-            inode_blocks.insert(curr_inode.direct[n], curr_inode_id);
-            check_logical(&mut problems, curr_inode_id, curr_inode.direct[n], n as u64, max_blocks);
-        }
-
-        if curr_inode.single_indirect != 0 {
-            if inode_blocks.contains_key(&curr_inode.single_indirect) {
-                problems.push(format!("block {} has already belonged to another inode", &curr_inode.single_indirect));
-            }
-            inode_blocks.insert(curr_inode.single_indirect, curr_inode_id);
-
-            let mut single_pointers_block = pool.take()?;
-            device.read(curr_inode.single_indirect, &mut single_pointers_block)?;
-            for n in 0..POINTERS_PER_BLOCK{
-                let data_block = get_u32(&single_pointers_block[..], n as usize * 4);
-                if data_block == 0 {
-                    continue;
-                }
-                if inode_blocks.contains_key(&data_block) {
-                    problems.push(format!("block {} has already belonged to another inode", &data_block));
-                }
-                inode_blocks.insert(data_block, curr_inode_id);
-                check_logical(&mut problems, curr_inode_id, data_block, 12 + n as u64, max_blocks);
-            }
-        }
-
-        if curr_inode.double_indirect != 0 {
-            if inode_blocks.contains_key(&curr_inode.double_indirect) {
-                problems.push(format!("block {} has already belonged to another inode", &curr_inode.double_indirect));
-            }
-            inode_blocks.insert(curr_inode.double_indirect, curr_inode_id);
-    
-            let mut single_pointers_buff = pool.take()?;
-            device.read(curr_inode.double_indirect, &mut single_pointers_buff)?;
-            for n in 0..POINTERS_PER_BLOCK{
-                let single_pointer_block_num = get_u32(&single_pointers_buff[..], n as usize * 4);
-                if single_pointer_block_num == 0 {
-                    continue;
-                }
-                if inode_blocks.contains_key(&single_pointer_block_num) {
-                    problems.push(format!("block {} has already belonged to another inode", &single_pointer_block_num));
-                }
-                inode_blocks.insert(single_pointer_block_num, curr_inode_id);
-    
-                let mut buff = pool.take()?;
-                device.read(single_pointer_block_num, &mut buff)?;
-                for x in 0..POINTERS_PER_BLOCK{
-                    let data_block = get_u32(&buff[..], x as usize * 4);
-                    if data_block == 0 {
-                        continue;
-                    }
-                    if inode_blocks.contains_key(&data_block) {
-                        problems.push(format!("block {} has already belonged to another inode", &data_block));
-                    }
-                    inode_blocks.insert(data_block, curr_inode_id);
-                    let logical = 12 + POINTERS_PER_BLOCK as u64 + n as u64 * POINTERS_PER_BLOCK as u64 + x as u64;
-                    check_logical(&mut problems, curr_inode_id, data_block, logical, max_blocks);
-                }
-            }
-        }
+        claim_blocks(device, pool, superblock, &curr_inode, &mut inode_blocks, &mut problems)?;
 
         let block_in_bitmap = superblock.inode_bitmap_blocks_start + ( (curr_inode_id - 1)/ BITS_PER_BLOCK as u32);
         let mut block = pool.take()?;
@@ -110,6 +60,36 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
         if !bit {
             problems.push(format!("inode {} is reachable but its bitmap bit is 0", curr_inode_id));
         }
+    }
+
+    let mut orphans: HashSet<u32> = HashSet::new();
+    let mut cur_orphan = superblock.orphan_head;
+    while cur_orphan != 0 {
+        if cur_orphan > superblock.total_inodes || !orphans.insert(cur_orphan) {
+            problems.push(format!("orphan list is broken at inode {}", cur_orphan));
+            break;
+        }
+        if visited.contains(&cur_orphan) {
+            problems.push(format!("inode {} is on the orphan list but still has a directory entry", cur_orphan));
+        }
+        let orphan = inode_table::read(cur_orphan, device, superblock, &pool)?;
+        if orphan.inode_type == Type::Free {
+            problems.push(format!("orphan list points to free inode {}", cur_orphan));
+            break;
+        }
+        if orphan.nlink != 0 {
+            problems.push(format!("orphan inode {} has nlink {}", cur_orphan, orphan.nlink));
+        }
+        claim_blocks(device, pool, superblock, &orphan, &mut inode_blocks, &mut problems)?;
+
+        let block_in_bitmap = superblock.inode_bitmap_blocks_start + ((cur_orphan - 1) / BITS_PER_BLOCK as u32);
+        let mut block = pool.take()?;
+        device.read(block_in_bitmap, &mut block)?;
+        if !get_bit(&block, (cur_orphan as usize - 1) % BITS_PER_BLOCK) {
+            problems.push(format!("orphan inode {} has its bitmap bit 0", cur_orphan));
+        }
+        visited.insert(cur_orphan);
+        cur_orphan = orphan.orphan_next;
     }
 
     for (&b, &owner) in inode_blocks.iter() {
@@ -258,7 +238,7 @@ mod tests {
     fn fs_with_big_file_is_clean() {
         let mut fs = new_fs_sized("fsck_big", 16 * MIB);
         fs.create_file("big", 0o644).unwrap();
-        let blocks = 12 + POINTERS_PER_BLOCK as usize + 5;
+        let blocks = 12 + crate::indirection::POINTERS_PER_BLOCK as usize + 5;
         write_data(&mut fs, "big", &vec![1u8; blocks * BLOCK_SIZE]);
         assert_clean(&mut fs);
     }
@@ -305,14 +285,17 @@ mod tests {
     }
 
     #[test]
-    fn open_unlinked_file_is_reported_until_closed() {
+    fn open_unlinked_file_is_on_orphan_list_until_closed() {
         let mut fs = new_fs("fsck_open_unlinked");
         fs.create_file("f", 0o644).unwrap();
+        let id = fs.stat_file("f").unwrap().id;
         let fd = fs.open_fd("f", R).unwrap();
         fs.unlink("f").unwrap();
-        assert!(has(&run(&mut fs), "unreachable"));
+        assert_eq!(fs.superblock.orphan_head, id);
+        assert_clean(&mut fs);
 
         fs.close_fd(fd).unwrap();
+        assert_eq!(fs.superblock.orphan_head, 0);
         assert_clean(&mut fs);
     }
 

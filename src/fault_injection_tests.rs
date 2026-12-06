@@ -136,3 +136,68 @@ fn sweep_rename_in_same_dir() {
         &|fs: &mut CrashFs| fs.rename("/a", "/b"),
         Expect::Atomic, REPLAY);
 }
+
+#[test]
+fn sweep_rename_replace_file_with_data() {
+    crash_sweep("fi_rename_replace_file", SIZE,
+        &|fs: &mut CleanFs| {
+            fs.create_file("/a", 0o644).unwrap();
+            fs.create_file("/b", 0o644).unwrap();
+            let fd = fs.open_fd("/b", W).unwrap();
+            fs.write_fd(fd, &vec![5u8; 3 * BLOCK_SIZE]).unwrap();
+            fs.close_fd(fd).unwrap();
+        },
+        &|fs: &mut CrashFs| fs.rename_replace("/a", "/b"),
+        Expect::Atomic, REPLAY);
+}
+
+#[test]
+fn sweep_rename_replace_dir_across_parents() {
+    crash_sweep("fi_rename_replace_dir", SIZE,
+        &|fs: &mut CleanFs| {
+            fs.mkdir("/p", 0o755).unwrap();
+            fs.mkdir("/q", 0o755).unwrap();
+            fs.mkdir("/p/d", 0o755).unwrap();
+            fs.mkdir("/q/e", 0o755).unwrap();
+        },
+        &|fs: &mut CrashFs| fs.rename_replace("/p/d", "/q/e"),
+        Expect::Atomic, REPLAY);
+}
+
+#[test]
+fn sweep_chmod() {
+    crash_sweep("fi_chmod", SIZE,
+        &|fs: &mut CleanFs| { fs.create_file("/f", 0o644).unwrap(); },
+        &|fs: &mut CrashFs| fs.chmod("/f", 0o600),
+        Expect::Atomic, REPLAY);
+}
+
+#[test]
+fn sweep_unlink_big_file_in_several_transactions() {
+    crash_sweep("fi_unlink_big", 8 * MIB,
+        &|fs: &mut CleanFs| {
+            fs.create_file("/big", 0o644).unwrap();
+            let fd = fs.open_fd("/big", W).unwrap();
+            fs.write_fd(fd, &vec![9u8; 140 * BLOCK_SIZE]).unwrap();
+            fs.close_fd(fd).unwrap();
+        },
+        &|fs: &mut CrashFs| fs.unlink("/big"),
+        Expect::Atomic, 2);
+}
+
+#[test]
+fn sweep_unlink_while_open_then_close() {
+    crash_sweep("fi_unlink_open", SIZE,
+        &|fs: &mut CleanFs| {
+            fs.create_file("/f", 0o644).unwrap();
+            let fd = fs.open_fd("/f", W).unwrap();
+            fs.write_fd(fd, &vec![3u8; 5 * BLOCK_SIZE]).unwrap();
+            fs.close_fd(fd).unwrap();
+        },
+        &|fs: &mut CrashFs| {
+            let fd = fs.open_fd("/f", W)?;
+            fs.unlink("/f")?;
+            fs.close_fd(fd)
+        },
+        Expect::Atomic, REPLAY);
+}

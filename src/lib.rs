@@ -18,6 +18,7 @@ pub mod fs;
 pub mod path;
 pub mod perm;
 pub mod file_system_check;
+pub mod repair;
 pub mod journal;
 #[cfg(test)] mod fault_injection_tests;
 pub mod counting_alloc;

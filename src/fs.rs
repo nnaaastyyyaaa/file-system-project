@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
-use crate::{ alloc::{alloc_inode, free_inode}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, FsResult}, file_io::{read_file, truncate_file, write_file},inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPooll,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
+use crate::{ alloc::{alloc_inode, free_inode}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, FsResult}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPooll,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
 
 pub const MAX_OPEN_FILES: usize = 64;
+pub const APPEND: u16 = 8;
 const TRUNC_CHUNK_BLOCKS: u64 = 64;
 const WRITE_CHUNK_BLOCKS: usize = 64;
 
@@ -76,7 +77,7 @@ impl<D: RawDevice> Fs<D> {
         }
         journal.sync()?;
 
-        Ok(Self {
+        let mut fs = Self {
             device: journal,
             superblock,
             pool,
@@ -84,7 +85,9 @@ impl<D: RawDevice> Fs<D> {
             opened_inodes: HashMap::new(),
             cwd: ROOT_INODE,
             current_user: ROOT_USER,
-        })
+        };
+        fs.recover_orphans()?;
+        Ok(fs)
     }
 
     pub fn unmount(mut self) -> FsResult<D> {
@@ -147,6 +150,82 @@ impl<D: RawDevice> Fs<D> {
         free_inode(&mut self.superblock, id, &self.pool, &mut self.device)
     }
 
+    fn write_superblock(&mut self) -> FsResult<()> {
+        let mut buff = self.pool.take()?;
+        self.superblock.encode(&mut buff);
+        self.device.write(0, &buff)
+    }
+
+
+    fn orphan_push(&mut self, inode: &mut Inode) -> FsResult<()> {
+        inode.orphan_next = self.superblock.orphan_head;
+        self.superblock.orphan_head = inode.id;
+        inode_table::write(inode, &mut self.device, &self.superblock, &self.pool)?;
+        self.write_superblock()
+    }
+
+
+    fn orphan_remove(&mut self, id: u32) -> FsResult<bool> {
+        let node = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
+
+        if self.superblock.orphan_head == id {
+            self.superblock.orphan_head = node.orphan_next;
+            self.write_superblock()?;
+            return Ok(true);
+        }
+
+        let mut cur = self.superblock.orphan_head;
+        for _ in 0..self.superblock.total_inodes {
+            if cur == 0 {
+                return Ok(false);
+            }
+            let mut prev = inode_table::read(cur, &mut self.device, &self.superblock, &self.pool)?;
+            if prev.orphan_next == id {
+                prev.orphan_next = node.orphan_next;
+                inode_table::write(&prev, &mut self.device, &self.superblock, &self.pool)?;
+                return Ok(true);
+            }
+            cur = prev.orphan_next;
+        }
+        Err(FsError::CORRUPT)
+    }
+
+
+    fn recover_orphans(&mut self) -> FsResult<()> {
+        let mut guard = self.superblock.total_inodes;
+        while self.superblock.orphan_head != 0 {
+            if guard == 0 {
+                return Err(FsError::CORRUPT);
+            }
+            guard -= 1;
+
+            let id = self.superblock.orphan_head;
+            let inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
+            if inode.inode_type != Type::Free && inode.nlink == 0 {
+                self.shrink_to(id, 0)?;
+                self.transaction(|fs| {
+                    fs.orphan_remove(id)?;
+                    fs.release_inode(id)
+                })?;
+            } else {
+                self.transaction(|fs| fs.orphan_remove(id).map(|_| ()))?;
+            }
+        }
+        Ok(())
+    }
+
+
+    fn retire_in_tx(&mut self, inode: &mut Inode, reclaim: bool) -> FsResult<bool> {
+        if reclaim && self.can_reclaim_in_tx(inode) {
+            self.reclaim_in_tx(inode)?;
+            return Ok(true);
+        }
+        if inode.nlink == 0 {
+            self.orphan_push(inode)?;
+        }
+        Ok(false)
+    }
+
     fn shrink_to(&mut self, id: u32, target: u64) -> FsResult<()> {
         self.transaction_steps(|fs, cp| {
             loop {
@@ -161,7 +240,15 @@ impl<D: RawDevice> Fs<D> {
                 }
 
                 let bs = BLOCK_SIZE as u64;
-                let aligned = cur - cur % bs;
+                let data_end = match last_allocated_block(&mut fs.device, &fs.pool, &inode)? {
+                    Some(last) => (last + 1) * bs,
+                    None => 0,
+                };
+                let effective = cur.min(data_end);
+                if effective <= target {
+                    return truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, target);
+                }
+                let aligned = effective - effective % bs;
                 let next = aligned.saturating_sub(TRUNC_CHUNK_BLOCKS * bs).max(target);
                 truncate_file(&mut fs.device, &fs.pool, &mut fs.superblock, &mut inode, next)?;
 
@@ -179,7 +266,10 @@ impl<D: RawDevice> Fs<D> {
             return Ok(());
         }
         self.shrink_to(id, 0)?;
-        self.transaction(|fs| fs.release_inode(id))
+        self.transaction(|fs| {
+            fs.orphan_remove(id)?;
+            fs.release_inode(id)
+        })
     }
 
     fn check_path(path: &str) -> FsResult<()> {
@@ -303,11 +393,8 @@ impl<D: RawDevice> Fs<D> {
             remove_entry(&mut fs.device, &mut fs.superblock, &mut parent, &fs.pool, &name)?;
             inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
 
-            if reclaim && fs.can_reclaim_in_tx(&inode) {
-                fs.reclaim_in_tx(&mut inode)?;
-                return Ok((id, true));
-            }
-            Ok((id, false))
+            let freed = fs.retire_in_tx(&mut inode, reclaim)?;
+            Ok((id, freed))
         })
     }
 
@@ -390,11 +477,11 @@ impl<D: RawDevice> Fs<D> {
     }
 
     pub fn open_fd(&mut self, path: &str, flags: u16) -> FsResult<usize> {
-        if flags & (R | W) == 0 || flags & !(R | W) != 0 {
+        if flags & (R | W) == 0 || flags & !(R | W | APPEND) != 0 || (flags & APPEND != 0 && flags & W == 0) {
             return Err(FsError::EINVAL);
         }
 
-        let inode = self.file_for_io(path, flags)?;
+        let inode = self.file_for_io(path, flags & (R | W))?;
 
         let fd = match self.opened_files.iter().position(|el| el.is_none()) {
             Some(fd) => fd,
@@ -444,10 +531,15 @@ impl<D: RawDevice> Fs<D> {
             return Err(FsError::EACCES);
         }
 
-        let done = self.write_at(file.inode_id, file.offset, buff)?;
+        let start = if file.flags & APPEND != 0 {
+            inode_table::read(file.inode_id, &mut self.device, &self.superblock, &self.pool)?.size
+        } else {
+            file.offset
+        };
+        let done = self.write_at(file.inode_id, start, buff)?;
 
         if let Some(Some(f)) = self.opened_files.get_mut(fd) {
-            f.offset += done;
+            f.offset = start + done;
         }
         Ok(done)
     }
@@ -590,11 +682,8 @@ impl<D: RawDevice> Fs<D> {
             parent.nlink = parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
             inode_table::write(&parent, &mut fs.device, &fs.superblock, &fs.pool)?;
 
-            if reclaim && fs.can_reclaim_in_tx(&inode) {
-                fs.reclaim_in_tx(&mut inode)?;
-                return Ok((id, true));
-            }
-            Ok((id, false))
+            let freed = fs.retire_in_tx(&mut inode, reclaim)?;
+            Ok((id, freed))
         })
     }
 
@@ -624,6 +713,20 @@ impl<D: RawDevice> Fs<D> {
     }
 
     pub fn move_file(&mut self, old_path: &str, new_path: &str) -> FsResult<()> {
+        self.move_tx(old_path, new_path, false, false).map(|_| ())
+    }
+    pub fn rename_replace(&mut self, old_path: &str, new_path: &str) -> FsResult<()> {
+        let victim = match self.move_tx(old_path, new_path, true, true) {
+            Err(FsError::TXFULL) => self.move_tx(old_path, new_path, true, false)?,
+            other => other?,
+        };
+        if let Some((id, false)) = victim {
+            self.maybe_free(id)?;
+        }
+        Ok(())
+    }
+
+    fn move_tx(&mut self, old_path: &str, new_path: &str, replace: bool, reclaim: bool) -> FsResult<Option<(u32, bool)>> {
         Self::check_path(old_path)?;
         Self::check_path(new_path)?;
 
@@ -666,33 +769,89 @@ impl<D: RawDevice> Fs<D> {
                 }
             }
 
+            let mut victim: Option<Inode> = None;
             {
                 let target_parent = match new_parent_own.as_mut() {
                     Some(p) => p,
                     None => &mut old_parent,
                 };
                 match lookup(&mut fs.device, &mut fs.superblock, target_parent, &fs.pool, &new_name) {
-                    Ok(_) => return Err(FsError::EEXIST),
+                    Ok(victim_id) => {
+                        if !replace {
+                            return Err(FsError::EEXIST);
+                        }
+                        if victim_id == old_id {
+                            return Ok(None);
+                        }
+                        let mut v = inode_table::read(victim_id, &mut fs.device, &fs.superblock, &fs.pool)?;
+                        let victim_is_dir = v.inode_type == Type::Dir;
+                        if is_dir && !victim_is_dir {
+                            return Err(FsError::ENOTDIR);
+                        }
+                        if !is_dir && victim_is_dir {
+                            return Err(FsError::EISDIR);
+                        }
+                        if victim_is_dir {
+                            if fs.cwd == victim_id {
+                                return Err(FsError::EINVAL);
+                            }
+                            let not_empty = directory::list(&mut fs.device, &mut fs.superblock, &mut v, &fs.pool)?
+                                .into_iter()
+                                .any(|(_, n)| n != "." && n != "..");
+                            if not_empty {
+                                return Err(FsError::ENOTEMPTY);
+                            }
+                        }
+                        victim = Some(v);
+                    }
                     Err(FsError::ENOENT) => {}
                     Err(e) => return Err(e),
                 }
             }
 
-            match new_parent_own.as_mut() {
-                Some(p) => add_entry(&mut fs.device, &mut fs.superblock, p, &fs.pool, old_id, &new_name)?,
-                None => add_entry(&mut fs.device, &mut fs.superblock, &mut old_parent, &fs.pool, old_id, &new_name)?,
+            {
+                let target_parent = match new_parent_own.as_mut() {
+                    Some(p) => p,
+                    None => &mut old_parent,
+                };
+                if victim.is_some() {
+                    replace_in_entry(&mut fs.device, &mut fs.superblock, target_parent, &fs.pool, &new_name, old_id)?;
+                } else {
+                    add_entry(&mut fs.device, &mut fs.superblock, target_parent, &fs.pool, old_id, &new_name)?;
+                }
             }
             remove_entry(&mut fs.device, &mut fs.superblock, &mut old_parent, &fs.pool, &old_name)?;
 
-            if is_dir && !same_parent {
+            let moved_dir_across = is_dir && !same_parent;
+            let victim_is_dir = matches!(&victim, Some(v) if v.inode_type == Type::Dir);
+
+            if moved_dir_across {
                 replace_in_entry(&mut fs.device, &mut fs.superblock, &mut old_inode, &fs.pool, "..", new_parent_id)?;
+            }
 
-                old_parent.nlink = old_parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
-                inode_table::write(&old_parent, &mut fs.device, &fs.superblock, &fs.pool)?;
-
+            if same_parent {
+                if victim_is_dir {
+                    old_parent.nlink = old_parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
+                    inode_table::write(&old_parent, &mut fs.device, &fs.superblock, &fs.pool)?;
+                }
+            } else {
+                if moved_dir_across {
+                    old_parent.nlink = old_parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
+                    inode_table::write(&old_parent, &mut fs.device, &fs.superblock, &fs.pool)?;
+                }
                 if let Some(p) = new_parent_own.as_mut() {
-                    p.nlink = p.nlink.checked_add(1).ok_or(FsError::CORRUPT)?;
-                    inode_table::write(p, &mut fs.device, &fs.superblock, &fs.pool)?;
+                    let mut changed = false;
+                    if moved_dir_across {
+                        p.nlink = p.nlink.checked_add(1).ok_or(FsError::CORRUPT)?;
+                        changed = true;
+                    }
+                    if victim_is_dir {
+                        p.nlink = p.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
+                        changed = true;
+                    }
+                    if changed {
+                        inode_table::write(p, &mut fs.device, &fs.superblock, &fs.pool)?;
+                    }
                 }
             }
 
@@ -700,7 +859,94 @@ impl<D: RawDevice> Fs<D> {
             old_inode.ctime = now;
             old_inode.mtime = now;
             inode_table::write(&old_inode, &mut fs.device, &fs.superblock, &fs.pool)?;
-            Ok(())
+
+            let mut result = None;
+            if let Some(mut v) = victim {
+                v.nlink = if victim_is_dir { 0 } else { v.nlink.checked_sub(1).ok_or(FsError::CORRUPT)? };
+                v.ctime = now;
+                inode_table::write(&v, &mut fs.device, &fs.superblock, &fs.pool)?;
+                let freed = fs.retire_in_tx(&mut v, reclaim)?;
+                result = Some((v.id, freed));
+            }
+            Ok(result)
         })
+    }
+
+    pub fn sync(&mut self) -> FsResult<()> {
+        self.device.checkpoint()
+    }
+
+    pub fn repair(&mut self) -> FsResult<crate::repair::RepairReport> {
+        if self.device.poisoned {
+            return Err(FsError::CORRUPT);
+        }
+        if self.device.active {
+            return Err(FsError::TXACTIVE);
+        }
+        crate::repair::repair(&mut self.device, &mut self.superblock, &self.pool)
+    }
+
+    fn require_owner(&self, inode: &Inode) -> FsResult<()> {
+        if self.current_user.uid == ROOT_USER.uid || self.current_user.uid == inode.uid {
+            Ok(())
+        } else {
+            Err(FsError::EPERM)
+        }
+    }
+
+    pub fn chmod(&mut self, path: &str, mode: u16) -> FsResult<()> {
+        if mode & !0o777 != 0 {
+            return Err(FsError::EINVAL);
+        }
+        self.transaction(|fs| {
+            let id = resolve_full(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
+            let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
+            fs.require_owner(&inode)?;
+            inode.mode = mode;
+            inode.ctime = now_ms();
+            inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)
+        })
+    }
+
+    pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> FsResult<()> {
+        if self.current_user.uid != ROOT_USER.uid {
+            return Err(FsError::EPERM);
+        }
+        self.transaction(|fs| {
+            let id = resolve_full(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
+            let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
+            inode.uid = uid;
+            inode.gid = gid;
+            inode.ctime = now_ms();
+            inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)
+        })
+    }
+
+    pub fn utimes(&mut self, path: &str, mtime: u64) -> FsResult<()> {
+        self.transaction(|fs| {
+            let id = resolve_full(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
+            let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
+            fs.require_owner(&inode)?;
+            inode.mtime = mtime;
+            inode.ctime = now_ms();
+            inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)
+        })
+    }
+
+    pub fn readlink(&mut self, path: &str) -> FsResult<String> {
+        let mut inode = self.stat_file(path)?;
+        if inode.inode_type != Type::Symlink {
+            return Err(FsError::EINVAL);
+        }
+        let size = inode.size as usize;
+        if size > BLOCK_SIZE {
+            return Err(FsError::CORRUPT);
+        }
+        let mut buff = vec![0u8; size];
+        let read = read_file(&mut self.device, &self.pool, &mut self.superblock, &mut inode, 0, &mut buff)?;
+        if read < size as u64 {
+            return Err(FsError::CORRUPT);
+        }
+        String::from_utf8(buff).map_err(|_| FsError::CORRUPT)
     }
 }

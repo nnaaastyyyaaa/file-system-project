@@ -25,7 +25,8 @@ pub struct Superblock {
     pub free_inodes: u32,
     pub block_cursor: u32,
     pub inode_cursor: u32,
-    pub clean_unmount: u32
+    pub clean_unmount: u32,
+    pub orphan_head: u32,
 }
 
 impl Superblock{
@@ -51,6 +52,7 @@ impl Superblock{
             block_cursor: 0,
             inode_cursor: 0,
             clean_unmount: 1,
+            orphan_head: 0,
         }
     }
 
@@ -76,6 +78,7 @@ impl Superblock{
         put_u32(buff, 68, self.block_cursor);
         put_u32(buff, 72, self.inode_cursor);
         put_u32(buff, 76, self.clean_unmount);
+        put_u32(buff, 80, self.orphan_head);
     }
 
     pub fn decode(buff: &BLOCK)-> FsResult<Self>{
@@ -107,6 +110,7 @@ impl Superblock{
             block_cursor: get_u32(buff, 68),
             inode_cursor: get_u32(buff, 72),
             clean_unmount: get_u32(buff, 76),
+            orphan_head: get_u32(buff, 80),
         })
     }
 
@@ -139,6 +143,10 @@ impl Superblock{
         }
 
         if self.root_inode < 1 || self.root_inode > self.total_inodes {
+            return Err(FsError::CORRUPT);
+        }
+
+        if self.orphan_head > self.total_inodes {
             return Err(FsError::CORRUPT);
         }
 

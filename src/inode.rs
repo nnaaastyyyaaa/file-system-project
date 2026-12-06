@@ -31,6 +31,8 @@ pub struct Inode{
     pub direct: [u32; DIRECT_POINTERS],
     pub single_indirect: u32,
     pub double_indirect: u32,
+    pub triple_indirect: u32,
+    pub orphan_next: u32,
 }
 
 impl Inode {
@@ -47,7 +49,9 @@ impl Inode {
             ctime: 0,
             direct: [0u32; DIRECT_POINTERS],
             single_indirect: 0,
-            double_indirect : 0
+            double_indirect : 0,
+            triple_indirect: 0,
+            orphan_next: 0,
         }
     }
 
@@ -76,6 +80,8 @@ impl Inode {
         put_u32(buff, 88, self.direct[11]);
         put_u32(buff, 92, self.single_indirect);
         put_u32(buff, 96, self.double_indirect);
+        put_u32(buff, 100, self.triple_indirect);
+        put_u32(buff, 104, self.orphan_next);
     }
 
     pub fn decode (buff: &[u8; INODE_SIZE]) -> FsResult<Self>{
@@ -104,7 +110,9 @@ impl Inode {
                 get_u32(buff, 88)
                 ],
             single_indirect: get_u32(buff, 92),
-            double_indirect: get_u32(buff, 96)
+            double_indirect: get_u32(buff, 96),
+            triple_indirect: get_u32(buff, 100),
+            orphan_next: get_u32(buff, 104)
         })
     }
 }
