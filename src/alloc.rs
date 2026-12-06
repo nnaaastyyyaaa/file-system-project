@@ -113,7 +113,7 @@ pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&Buf
 
 #[cfg(test)]
 mod test{
-    use crate::{test_utils::{MIB, full_image}};
+    use crate::{raw_device::BLOCK_SIZE, test_utils::{MIB, full_image}};
     use super::*;
 
     #[test]
@@ -210,6 +210,127 @@ mod test{
 
         assert_eq!(free_inode(&mut sb, bit, &pool, &mut img), Err(FsError::CORRUPT));
         assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn alloc_bit_starts_from_cursor_block_and_writes_where_it_reads() {
+        let (mut img, pool, _sb) = full_image("alloc_bit_cursor", 4 * MIB);
+        let start = 200;
+
+        let mut buf = [0u8; BLOCK_SIZE] ;
+        for bit in 0..3 { set_bit(&mut buf, bit, true); }
+        img.write(start + 1, &buf).unwrap();
+
+        let mut cursor = 1;
+        let got = alloc_bit(start, 3, &mut cursor, &pool, &mut img).unwrap();
+        assert_eq!(got, BITS_PER_BLOCK as u32 + 3);
+        assert_eq!(cursor, 1);
+
+        img.read(start + 1, &mut buf).unwrap();
+        for bit in 0..4 { assert!(get_bit(&buf, bit), "bit {bit}"); }
+        assert!(!get_bit(&buf, 4));
+        for n in [start - 1, start, start + 2] {
+            img.read(n, &mut buf).unwrap();
+            assert_eq!(buf, [0u8; BLOCK_SIZE] , "block {n} was touched");
+        }
+    }
+
+    #[test]
+    fn alloc_bit_moves_to_next_block_when_current_is_full() {
+        let (mut img, pool, _sb) = full_image("alloc_bit_next_block", 4 * MIB);
+        let start = 200;
+
+        img.write(start + 1, &[0xFFu8; BLOCK_SIZE]).unwrap();
+
+        let mut cursor = 1;
+        let got = alloc_bit(start, 3, &mut cursor, &pool, &mut img).unwrap();
+        assert_eq!(got, 2 * BITS_PER_BLOCK as u32);
+        assert_eq!(cursor, 2);
+
+        let mut buf = [0u8; BLOCK_SIZE] ;
+        img.read(start + 2, &mut buf).unwrap();
+        assert!(get_bit(&buf, 0));
+    }
+
+    #[test]
+    fn alloc_bit_survives_huge_cursor() {
+        let (mut img, pool, _sb) = full_image("alloc_bit_huge_cursor", 4 * MIB);
+
+        let mut cursor = u32::MAX;
+        let got = alloc_bit(200, 3, &mut cursor, &pool, &mut img).unwrap();
+        assert_eq!(got, 0);
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn free_bit_clears_the_bit_in_the_right_block() {
+        let (mut img, pool, _sb) = full_image("free_bit_right_block", 4 * MIB);
+        let start = 200;
+        let bit = BITS_PER_BLOCK as u32 + 5;
+
+        let mut buf = [0u8; BLOCK_SIZE] ;
+        set_bit(&mut buf, 5, true);
+        img.write(start + 1, &buf).unwrap();
+
+        free_bit(start, 3, bit, &pool, &mut img).unwrap();
+
+        for n in [start - 1, start, start + 1, start + 2] {
+            img.read(n, &mut buf).unwrap();
+            assert_eq!(buf, [0u8; BLOCK_SIZE] , "block {n}");
+        }
+        assert_eq!(free_bit(start, 3, bit, &pool, &mut img), Err(FsError::CORRUPT));
+        assert_eq!(free_bit(start, 3, 3 * BITS_PER_BLOCK as u32, &pool, &mut img), Err(FsError::EINVAL));
+    }
+
+    #[test]
+    fn free_inode_accepts_boundaries_and_updates_counter() {
+        let (mut img, pool, mut sb) = full_image("free_inode_boundaries", 4 * MIB);
+        let before = sb.free_inodes;
+
+        free_inode(&mut sb, 1, &pool, &mut img).unwrap();
+        assert_eq!(sb.free_inodes, before + 1);
+
+        let last = sb.total_inodes;
+        let block = sb.inode_bitmap_blocks_start + (last - 1) / BITS_PER_BLOCK as u32;
+        let mut buf = [0u8; BLOCK_SIZE] ;
+        img.read(block, &mut buf).unwrap();
+        set_bit(&mut buf, ((last - 1) % BITS_PER_BLOCK as u32) as usize, true);
+        img.write(block, &buf).unwrap();
+
+        free_inode(&mut sb, last, &pool, &mut img).unwrap();
+        assert_eq!(sb.free_inodes, before + 2);
+
+        assert_eq!(free_inode(&mut sb, 0, &pool, &mut img), Err(FsError::EINVAL));
+        assert_eq!(free_inode(&mut sb, last + 1, &pool, &mut img), Err(FsError::EINVAL));
+        assert_eq!(sb.free_inodes, before + 2);
+    }
+
+    #[test]
+    fn free_block_accepts_boundaries_and_updates_counter() {
+        let (mut img, pool, mut sb) = full_image("free_block_boundaries", 4 * MIB);
+        let before = sb.free_blocks;
+        let first = sb.data_table_start;
+
+        free_block(&mut sb, first, &pool, &mut img).unwrap();
+        assert_eq!(sb.free_blocks, before + 1);
+        let mut buf = [0u8;  BLOCK_SIZE] ;
+        img.read(sb.data_bitmap_blocks_start, &mut buf).unwrap();
+        assert!(!get_bit(&buf, 0));
+
+        let last = sb.total_blocks - 1;
+        let index = last - first;
+        let block = sb.data_bitmap_blocks_start + index / BITS_PER_BLOCK as u32;
+        img.read(block, &mut buf).unwrap();
+        set_bit(&mut buf, (index % BITS_PER_BLOCK as u32) as usize, true);
+        img.write(block, &buf).unwrap();
+
+        free_block(&mut sb, last, &pool, &mut img).unwrap();
+        assert_eq!(sb.free_blocks, before + 2);
+
+        let total = sb.total_blocks;
+        assert_eq!(free_block(&mut sb, first - 1, &pool, &mut img), Err(FsError::EINVAL));
+        assert_eq!(free_block(&mut sb, total, &pool, &mut img), Err(FsError::EINVAL));
+        assert_eq!(sb.free_blocks, before + 2);
     }
 
 }

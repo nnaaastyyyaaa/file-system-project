@@ -652,4 +652,20 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         assert_eq!(resolve_block(&mut dev, &pool, &mut sb, &mut inode, false, 1037).unwrap(), 0);
         assert_eq!(pool.in_use(), 0);
     }
+
+    #[test]
+    fn max_blocks_matches_the_pointer_layout() {
+        assert_eq!(MAX_BLOCKS, 1_049_612);
+
+        let (mut dev, pool, mut sb) = full_image("max_blocks_literal", 4 * MIB);
+        let mut inode = Inode::empty(2);
+
+        assert_ne!(resolve_block(&mut dev, &pool, &mut sb, &mut inode, true, 5_000).unwrap(), 0);
+        assert_ne!(resolve_block(&mut dev, &pool, &mut sb, &mut inode, true, 1_049_611).unwrap(), 0);
+        assert_eq!(
+            resolve_block(&mut dev, &pool, &mut sb, &mut inode, true, 1_049_612),
+            Err(FsError::EFBIG)
+        );
+        assert_eq!(pool.in_use(), 0);
+    }
 }

@@ -145,4 +145,26 @@ mod tests{
         assert_eq!(decode_entry(&buff), Err(FsError::EINVAL));
     }
 
+    #[test]
+    fn buffer_of_exact_entry_size_is_accepted(){
+        let mut buff = [0u8; ENTRY_SIZE];
+        encode_entry(&mut buff, 7, "a").unwrap();
+        assert_eq!(decode_entry(&buff).unwrap(), Some((7, "a".to_string())));
+
+        let mut short = [0u8; ENTRY_SIZE - 1];
+        assert_eq!(encode_entry(&mut short, 7, "a"), Err(FsError::EINVAL));
+        assert_eq!(decode_entry(&short), Err(FsError::EINVAL));
+    }
+
+    #[test]
+    fn name_of_max_length_roundtrips_and_longer_is_corrupt(){
+        let name = "x".repeat(NAME_SIZE);
+        let mut buff = [0u8; ENTRY_SIZE];
+        encode_entry(&mut buff, 5, &name).unwrap();
+        assert_eq!(decode_entry(&buff).unwrap(), Some((5, name)));
+
+        buff[4] = (NAME_SIZE + 1) as u8;
+        assert_eq!(decode_entry(&buff), Err(FsError::CORRUPT));
+    }
+
 }

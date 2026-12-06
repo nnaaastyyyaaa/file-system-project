@@ -350,4 +350,23 @@ mod tests{
         assert_eq!(entries[64], (100, "extra".to_string()));
         assert_eq!(pool.in_use(), 0);
     }
+
+    #[test]
+    fn replace_in_entry_changes_only_the_named_entry(){
+        let (mut device, pool, mut superblock) = full_image("replace_in_entry_changes_id", 4 * MIB);
+        let mut root = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
+        add_entry(&mut device, &mut superblock, &mut root, &pool, 5, "a").unwrap();
+        add_entry(&mut device, &mut superblock, &mut root, &pool, 6, "b").unwrap();
+
+        replace_in_entry(&mut device, &mut superblock, &mut root, &pool, "a", 9).unwrap();
+
+        assert_eq!(lookup(&mut device, &mut superblock, &mut root, &pool, "a").unwrap(), 9);
+        assert_eq!(lookup(&mut device, &mut superblock, &mut root, &pool, "b").unwrap(), 6);
+        assert_eq!(lookup(&mut device, &mut superblock, &mut root, &pool, ".").unwrap(), 1);
+        assert_eq!(
+            replace_in_entry(&mut device, &mut superblock, &mut root, &pool, "missing", 3),
+            Err(FsError::ENOENT)
+        );
+        assert_eq!(pool.in_use(), 0);
+    }
 }

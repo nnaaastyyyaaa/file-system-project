@@ -197,5 +197,23 @@ use super::*;
         assert_eq!(inode_location(33,100), (101, 0));
     }
 
+    #[test]
+    fn every_type_is_decoded(){
+        for t in [Type::Free, Type::File, Type::Dir, Type::Symlink] {
+            let mut buff = [0u8; INODE_SIZE];
+            buff[4] = t as u8;
+            assert_eq!(Inode::decode(&buff).unwrap().inode_type, t);
+        }
+    }
 
+    #[test]
+    fn now_ms_returns_current_time(){
+        let a = now_ms();
+        assert!(a > 1_700_000_000_000, "now_ms = {a}");
+        let b = now_ms();
+        assert!(b >= a);
+
+        let expected = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(expected.abs_diff(b) < 5_000);
+    }
 }

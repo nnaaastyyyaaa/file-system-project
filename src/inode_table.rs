@@ -83,4 +83,18 @@ mod tests{
         assert_eq!(read(0, &mut img, &sb, &pool), Err(FsError::EINVAL)  );
         assert_eq!(read(sb.total_inodes + 1, &mut img, &sb, &pool), Err(FsError::EINVAL)  );
     }
+
+    #[test]
+    fn id_range_is_checked_exactly(){
+        let (mut img, pool, sb) = full_image("id_range_is_checked", 4 * MIB);
+        let last = sb.total_inodes;
+
+        write(&inode(last), &mut img, &sb, &pool).unwrap();
+        assert_eq!(read(last, &mut img, &sb, &pool).unwrap(), inode(last));
+
+        assert_eq!(read(0, &mut img, &sb, &pool), Err(FsError::EINVAL));
+        assert_eq!(read(last + 1, &mut img, &sb, &pool), Err(FsError::EINVAL));
+        assert_eq!(write(&inode(0), &mut img, &sb, &pool), Err(FsError::EINVAL));
+        assert_eq!(write(&inode(last + 1), &mut img, &sb, &pool), Err(FsError::EINVAL));
+    }
 }

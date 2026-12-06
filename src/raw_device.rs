@@ -237,4 +237,20 @@ use super::*;
         store.write(0,&data).unwrap();
         assert!(store.sync().is_ok());
     }
+
+    #[test]
+    fn open_counts_blocks_from_file_length(){
+        let path = temp_image("open_block_count");
+        let size = (3 * BLOCK_SIZE + 100) as u64;
+        drop(FileDevice::create(path.to_str().unwrap(), size).unwrap());
+
+        let mut store = FileDevice::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(store.total_blocks(), 3);
+
+        let mut buff = [0u8; BLOCK_SIZE];
+        assert!(store.read(2, &mut buff).is_ok());
+        assert_eq!(store.read(3, &mut buff), Err(FsError::EINVAL));
+
+        remove_file(path).unwrap();
+    }
 }

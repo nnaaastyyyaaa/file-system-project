@@ -256,7 +256,7 @@ pub fn inode(id: u32) -> Inode
                     std::fs::copy(&crash_copy, &scratch).unwrap();
                     let mut f = FaultyDevice::new(FileDevice::open(scratch.to_str().unwrap()).unwrap());
                     f.ops_left = Some(k);
-                    let _ = Fs::mount(f, new_pool());                        // може впасти посеред replay
+                    let _ = Fs::mount(f, new_pool());             
                     let mut fs4 = Fs::mount(FileDevice::open(scratch.to_str().unwrap()).unwrap(), new_pool()).unwrap();
                     let st = snapshot(&mut fs4);
                     assert!(allowed(&st, &mut fs4), "n={n}, k={k}: недопустимий стан після збою в replay:\n{st}");

@@ -117,8 +117,28 @@ pub fn resolve_full<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock
 mod tests {
     use super::*;
     use crate::{
+        alloc::alloc_inode, directory::add_entry, file_io::write_file,
         perm::ROOT_USER, test_utils::setup,
     };
+
+    fn mk_symlink<D: RawDevice>(device: &mut D, pool: &BufferPooll, sb: &mut Superblock, parent: u32, name: &str, target: &[u8]) -> u32 {
+        let id = alloc_inode(sb, pool, device).unwrap();
+        let mut inode = Inode::empty(id);
+        inode.inode_type = Type::Symlink;
+        inode.nlink = 1;
+        inode.mode = 0o777;
+        let written = write_file(device, pool, sb, &mut inode, 0, target).unwrap();
+        assert_eq!(written, target.len() as u64);
+        inode_table::write(&inode, device, sb, pool).unwrap();
+
+        let mut p = inode_table::read(parent, device, sb, pool).unwrap();
+        add_entry(device, sb, &mut p, pool, id, name).unwrap();
+        id
+    }
+
+    fn resolve(d: &mut crate::raw_device::FileDevice, pool: &BufferPooll, sb: &mut Superblock, path: &str) -> FsResult<u32> {
+        resolve_full(d, pool, sb, ROOT_INODE, &ROOT_USER, path)
+    }
 
 
     #[test]
@@ -280,6 +300,81 @@ mod tests {
             resolve_full(&mut d, &pool, &mut sb, t.top, &ROOT_USER, "x"),
             Err(FsError::ENOTDIR)
         );
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn absolute_symlink_to_file_is_followed() {
+        let (mut d, pool, mut sb, t) = setup("rp_sym_abs");
+        mk_symlink(&mut d, &pool, &mut sb, ROOT_INODE, "s", b"/a/g");
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/s"), Ok(t.g));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn relative_symlink_is_resolved_from_its_directory() {
+        let (mut d, pool, mut sb, t) = setup("rp_sym_rel");
+        mk_symlink(&mut d, &pool, &mut sb, t.a, "rel", b"b/f");
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/a/rel"), Ok(t.f));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn symlink_to_directory_in_the_middle_of_a_path() {
+        let (mut d, pool, mut sb, t) = setup("rp_sym_mid");
+        mk_symlink(&mut d, &pool, &mut sb, ROOT_INODE, "s", b"/a");
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/s/b/f"), Ok(t.f));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn symlink_loop_returns_eloop() {
+        let (mut d, pool, mut sb, _t) = setup("rp_sym_loop");
+        mk_symlink(&mut d, &pool, &mut sb, ROOT_INODE, "s", b"/s");
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/s"), Err(FsError::ELOOP));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    fn chain(d: &mut crate::raw_device::FileDevice, pool: &BufferPooll, sb: &mut Superblock, n: usize) {
+        for i in 1..=n {
+            let target = if i < n { format!("/l{}", i + 1) } else { "/top".to_string() };
+            mk_symlink(d, pool, sb, ROOT_INODE, &format!("l{i}"), target.as_bytes());
+        }
+    }
+
+    #[test]
+    fn chain_of_40_symlinks_resolves() {
+        let (mut d, pool, mut sb, t) = setup("rp_sym_chain_40");
+        chain(&mut d, &pool, &mut sb, 40);
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/l1"), Ok(t.top));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn chain_of_41_symlinks_returns_eloop() {
+        let (mut d, pool, mut sb, _t) = setup("rp_sym_chain_41");
+        chain(&mut d, &pool, &mut sb, 41);
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/l1"), Err(FsError::ELOOP));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn symlink_target_of_exactly_one_block_is_accepted() {
+        let (mut d, pool, mut sb, t) = setup("rp_sym_one_block");
+        let mut target = vec![b'/'; BLOCK_SIZE - 3];
+        target.extend_from_slice(b"top");
+        assert_eq!(target.len(), BLOCK_SIZE);
+        mk_symlink(&mut d, &pool, &mut sb, ROOT_INODE, "s", &target);
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/s"), Ok(t.top));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn symlink_target_larger_than_one_block_is_corrupt() {
+        let (mut d, pool, mut sb, _t) = setup("rp_sym_too_big");
+        let target = vec![b'/'; BLOCK_SIZE + 1];
+        mk_symlink(&mut d, &pool, &mut sb, ROOT_INODE, "s", &target);
+        assert_eq!(resolve(&mut d, &pool, &mut sb, "/s"), Err(FsError::CORRUPT));
         assert_eq!(pool.in_use(), 0);
     }
 }

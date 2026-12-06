@@ -264,4 +264,16 @@ use super::*;
         assert_eq!(superblock.validate(u32::MAX), Err(FsError::CORRUPT));
     }
 
+    #[test]
+    fn validate_accepts_bitmaps_of_several_blocks(){
+        let layout = Layout::compute(64 * MIB, Some(40_000)).unwrap();
+        let superblock = Superblock::new(&layout);
+        assert!(superblock.inode_bitmap_blocks >= 2);
+        assert_eq!(superblock.validate(superblock.total_blocks), Ok(()));
+
+        let layout = Layout::compute(512 * MIB, None).unwrap();
+        let superblock = Superblock::new(&layout);
+        assert!(superblock.data_bitmap_blocks >= 2);
+        assert_eq!(superblock.validate(superblock.total_blocks), Ok(()));
+    }
 }

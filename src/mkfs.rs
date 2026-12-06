@@ -8,7 +8,7 @@ fn init_bitmap<D: RawDevice>(start: u32, blocks: u32, valid_bits: usize, pool: &
         if  n < full_blocks as u32 {
         }else if n == full_blocks as u32{
             mark_tail_used(&mut buff, bits_in_not_full);
-        }else if n > full_blocks as u32{
+        }else{
             mark_tail_used(&mut buff, 0);
         }
         device.write(start + n, &mut buff)?;
@@ -150,5 +150,48 @@ mod tests {
         let mut file_device = FileDevice::create(image.to_str().unwrap(), MIB).unwrap();
         let pool = BufferPooll::new();
         assert_eq!(mkfs(&pool, &mut file_device, Some(100)), Err(FsError::EINVAL));
+    }
+
+    #[test]
+    fn root_inode_is_described_correctly(){
+        let image = temp_image("root_inode_is_described_correctly");
+        let mut device = FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap();
+        let pool = BufferPooll::new();
+        let superblock = mkfs(&pool, &mut device, None).unwrap();
+
+        let root = inode_table::read(ROOT_INODE, &mut device, &superblock, &pool).unwrap();
+        assert_eq!(root.inode_type, Type::Dir);
+        assert_eq!(root.nlink, 2);
+        assert_eq!(root.mode, 0o777);
+        assert_eq!(root.size, 2 * ENTRY_SIZE as u64);
+        assert_eq!(root.direct[0], superblock.data_table_start);
+        std::fs::remove_file(image).unwrap();
+    }
+
+    #[test]
+    fn init_bitmap_fills_every_block_at_the_right_place(){
+        let image = temp_image("init_bitmap_fills_every_block");
+        let mut device = FileDevice::create(image.to_str().unwrap(), MIB).unwrap();
+        let pool = BufferPooll::new();
+
+        init_bitmap(4, 3, 10, &pool, &mut device).unwrap();
+
+        let mut buff = [0u8; BLOCK_SIZE];
+        device.read(4, &mut buff).unwrap();
+        for bit in 0..10 {
+            assert!(!get_bit(&buff, bit), "bit {bit}");
+        }
+        for bit in 10..BITS_PER_BLOCK {
+            assert!(get_bit(&buff, bit), "bit {bit}");
+        }
+        for n in [5, 6] {
+            device.read(n, &mut buff).unwrap();
+            assert_eq!(count_zero_bits(&buff), 0, "block {n}");
+        }
+        for n in [3, 7] {
+            device.read(n, &mut buff).unwrap();
+            assert_eq!(count_zero_bits(&buff), BITS_PER_BLOCK, "block {n}");
+        }
+        std::fs::remove_file(image).unwrap();
     }
 }

@@ -20,3 +20,5 @@ pub mod perm;
 pub mod file_system_check;
 pub mod journal;
 #[cfg(test)] mod fault_injection_tests;
+pub mod counting_alloc;
+#[cfg(test)] mod property_tests;

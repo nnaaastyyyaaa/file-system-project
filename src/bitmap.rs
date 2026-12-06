@@ -120,4 +120,22 @@ mod tests{
 
         assert_eq!(find_zero_bit(&buff, 0), None);
     }
+        #[test]
+    fn set_bit_is_idempotent_and_touches_only_its_bit(){
+        let mut buff = [0u8; BLOCK_SIZE];
+
+        set_bit(&mut buff, 5, true);
+        set_bit(&mut buff, 5, true);
+        assert_eq!(get_bit(&buff, 5), true);
+
+        set_bit(&mut buff, 5, false);
+        set_bit(&mut buff, 5, false);
+        assert_eq!(get_bit(&buff, 5), false);
+
+        buff[0] = 0b1010_1010;
+        set_bit(&mut buff, 1, true);
+        assert_eq!(buff[0], 0b1010_1010);
+        set_bit(&mut buff, 0, true);
+        assert_eq!(buff[0], 0b1010_1011);
+    }
 }

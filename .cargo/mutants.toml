@@ -1,0 +1,18 @@
+
+exclude_globs = [
+    "src/main.rs",
+    "src/test_utils.rs",
+    "src/counting_alloc.rs",
+    "src/fault_injection_tests.rs",
+    "src/property_tests.rs",
+]
+
+exclude_re = [
+    "impl Debug",
+    "BufferPooll::peak_in_use",
+    "BufferPooll::peak_bytes",
+    "BufferPooll::reset_peak",
+]
+
+timeout_multiplier = 3.0
+minimum_test_timeout = 120.0
