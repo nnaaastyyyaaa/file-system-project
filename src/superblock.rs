@@ -209,7 +209,18 @@ use super::*;
         let layout = Layout::compute(64*MIB, None).unwrap();
         let  superblock = Superblock::new(&layout);
         assert_eq!(superblock.validate(superblock.total_blocks), Ok(()));
+    }
 
+    #[test]
+    fn orphan_head_must_name_an_existing_inode(){
+        let layout = Layout::compute(64*MIB, None).unwrap();
+        let mut superblock = Superblock::new(&layout);
+
+        superblock.orphan_head = superblock.total_inodes;
+        assert_eq!(superblock.validate(superblock.total_blocks), Ok(()));
+
+        superblock.orphan_head = superblock.total_inodes + 1;
+        assert_eq!(superblock.validate(superblock.total_blocks), Err(FsError::CORRUPT));
     }
 
     #[test]
