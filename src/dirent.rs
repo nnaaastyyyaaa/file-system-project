@@ -1,9 +1,9 @@
-use crate::{codec::{get_u32, put_u32}, error::{FsError, FsResult}};
+use crate::{codec::{get_u32, put_u32}, error::{FsError, Result}};
 
 pub const ENTRY_SIZE: usize = 64;
 pub const NAME_SIZE: usize = 59;
 
-pub fn encode_entry(buff: &mut [u8], id:u32, name: &str) -> FsResult<()> {
+pub fn encode_entry(buff: &mut [u8], id:u32, name: &str) -> Result<()> {
     if id == 0 { 
         return Err(FsError::EINVAL)
     }
@@ -28,7 +28,7 @@ pub fn encode_entry(buff: &mut [u8], id:u32, name: &str) -> FsResult<()> {
     Ok(())
 }
 
-pub fn decode_entry(buff: &[u8]) -> FsResult<Option<(u32, String)>>{
+pub fn decode_entry(buff: &[u8]) -> Result<Option<(u32, String)>>{
     if buff.len() < ENTRY_SIZE { 
         return Err(FsError::EINVAL)
     }

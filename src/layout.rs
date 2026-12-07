@@ -1,4 +1,4 @@
-use crate::{bitmap::BITS_PER_BLOCK, error::{FsError, FsResult}, raw_device::BLOCK_SIZE};
+use crate::{bitmap::BITS_PER_BLOCK, error::{FsError, Result}, raw_device::BLOCK_SIZE};
 
 pub const INODE_SIZE: usize = 128;
 pub const INODES_PER_BLOCK: u32 = (BLOCK_SIZE / INODE_SIZE) as u32;
@@ -22,7 +22,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn compute(image_size: u64, inode_count: Option<u32>) -> FsResult<Layout> {
+    pub fn compute(image_size: u64, inode_count: Option<u32>) -> Result<Layout> {
        let total_blocks = u32::try_from(image_size / BLOCK_SIZE as u64).map_err(|_| FsError::EINVAL)?;
        let wanted_inodes = match inode_count{
             Some(0) => return Err(FsError::EINVAL),   

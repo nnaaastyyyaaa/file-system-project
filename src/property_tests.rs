@@ -6,7 +6,7 @@ use crate::{
     fs::Fs,
     inode::Type,
     inode_table,
-    mem::{BufferPooll, MEMORY_BUDGET, POOLL_BUFFERS},
+    mem::{BufferPool, MEMORY_BUDGET, POOL_BUFFERS},
     raw_device::FileDevice,
     test_utils::{MIB, temp_image},
 };
@@ -132,7 +132,7 @@ fn check_all(fs: &mut Fs<FileDevice>) -> Result<(), String> {
     if fs.pool.in_use() != 0 {
         return Err(format!("у пулі лишилось {} буферів", fs.pool.in_use()));
     }
-    if fs.pool.peak_in_use() > POOLL_BUFFERS || fs.pool.allocated_bytes() != MEMORY_BUDGET {
+    if fs.pool.peak_in_use() > POOL_BUFFERS || fs.pool.allocated_bytes() != MEMORY_BUDGET {
         return Err("бюджет пам'яті порушено".to_string());
     }
     let root = crate::superblock::ROOT_INODE;
@@ -146,7 +146,7 @@ pub fn run_sequence(ops: &[Op]) -> Result<(), String> {
     let image = temp_image(&name);
     let path = image.to_str().unwrap();
     let device = FileDevice::create(path, 4 * MIB).map_err(|e| format!("{e:?}"))?;
-    let mut fs = Fs::format_fs(device, BufferPooll::new(), None).map_err(|e| format!("{e:?}"))?;
+    let mut fs = Fs::format_fs(device, BufferPool::new(), None).map_err(|e| format!("{e:?}"))?;
     check_all(&mut fs)?;
 
     for (i, op) in ops.iter().enumerate() {
@@ -155,7 +155,7 @@ pub fn run_sequence(ops: &[Op]) -> Result<(), String> {
     }
 
     let device = fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
-    let mut fs = Fs::mount(device, BufferPooll::new()).map_err(|e| format!("mount: {e:?}"))?;
+    let mut fs = Fs::mount(device, BufferPool::new()).map_err(|e| format!("mount: {e:?}"))?;
     check_all(&mut fs).map_err(|e| format!("після перемонтування: {e}"))?;
     let _ = std::fs::remove_file(image);
     Ok(())

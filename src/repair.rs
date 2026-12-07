@@ -4,12 +4,12 @@ use crate::{
     alloc::alloc_inode,
     bitmap::{BITS_PER_BLOCK, mark_tail_used, set_bit},
     directory::{self, add_entry, lookup, remove_entry, replace_in_entry},
-    error::{FsError, FsResult},
+    error::{FsError, Result},
     file_system_check::fsck,
     indirection::{BlockRole, clear_block_ref, walk_blocks},
     inode::{Inode, Type, now_ms},
     inode_table,
-    mem::BufferPooll,
+    mem::BufferPool,
     raw_device::{BLOCK_SIZE, RawDevice},
     superblock::{ROOT_INODE, Superblock},
 };
@@ -45,7 +45,7 @@ struct Analysis {
     root_ok: bool,
 }
 
-fn analyze<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPooll) -> FsResult<Analysis> {
+fn analyze<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPool) -> Result<Analysis> {
     let mut a = Analysis {
         exists: BTreeSet::new(),
         reachable: BTreeSet::new(),
@@ -84,7 +84,7 @@ fn analyze<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPooll) ->
         if dir.inode_type != Type::Dir {
             continue;
         }
-        let entries = match directory::list(device, &mut { sb.clone() }, &mut dir, pool) {
+        let entries = match directory::list(device, &mut { *sb }, &mut dir, pool) {
             Ok(entries) => entries,
             Err(_) => {
                 a.unreadable_dirs.push(dir_id);
@@ -156,7 +156,7 @@ fn lost_inodes(a: &Analysis) -> BTreeSet<u32> {
         .collect()
 }
 
-fn fix_structure<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPooll, a: &Analysis, report: &mut RepairReport) -> FsResult<bool> {
+fn fix_structure<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool, a: &Analysis, report: &mut RepairReport) -> Result<bool> {
     let mut changed = false;
 
     for &id in &a.broken_trees {
@@ -216,7 +216,7 @@ fn fix_structure<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buffe
     Ok(changed)
 }
 
-fn rebuild_bitmaps<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPooll, a: &Analysis, report: &mut RepairReport) -> FsResult<()> {
+fn rebuild_bitmaps<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool, a: &Analysis, report: &mut RepairReport) -> Result<()> {
     let mut rewritten = 0;
 
     for n in 0..sb.inode_bitmap_blocks {
@@ -276,13 +276,13 @@ fn rebuild_bitmaps<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buf
     write_superblock(device, sb, pool)
 }
 
-fn write_superblock<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPooll) -> FsResult<()> {
+fn write_superblock<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPool) -> Result<()> {
     let mut buff = pool.take()?;
     sb.encode(&mut buff);
     device.write(0, &buff)
 }
 
-fn ensure_lost_found<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPooll) -> FsResult<u32> {
+fn ensure_lost_found<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool) -> Result<u32> {
     let mut root = inode_table::read(ROOT_INODE, device, sb, pool)?;
     match lookup(device, sb, &mut root, pool, LOST_FOUND) {
         Ok(id) => {
@@ -315,7 +315,7 @@ fn ensure_lost_found<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &B
     }
 }
 
-fn reconnect_lost<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPooll, a: &Analysis, report: &mut RepairReport) -> FsResult<bool> {
+fn reconnect_lost<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool, a: &Analysis, report: &mut RepairReport) -> Result<bool> {
     let lost = lost_inodes(a);
     if lost.is_empty() {
         return Ok(false);
@@ -324,15 +324,14 @@ fn reconnect_lost<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buff
     let mut inside_lost = BTreeSet::new();
     for &id in &lost {
         let mut inode = inode_table::read(id, device, sb, pool)?;
-        if inode.inode_type == Type::Dir {
-            if let Ok(entries) = directory::list(device, sb, &mut inode, pool) {
+        if inode.inode_type == Type::Dir
+            && let Ok(entries) = directory::list(device, sb, &mut inode, pool) {
                 for (target, name) in entries {
                     if name != "." && name != ".." && lost.contains(&target) && target != id {
                         inside_lost.insert(target);
                     }
                 }
             }
-        }
     }
     let mut top: Vec<u32> = lost.iter().copied().filter(|id| !inside_lost.contains(id)).collect();
     if top.is_empty() {
@@ -365,7 +364,7 @@ fn reconnect_lost<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buff
     Ok(changed)
 }
 
-fn fix_nlinks<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPooll, a: &Analysis, report: &mut RepairReport) -> FsResult<bool> {
+fn fix_nlinks<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPool, a: &Analysis, report: &mut RepairReport) -> Result<bool> {
     let mut changed = false;
     for &id in &a.reachable {
         let mut inode = inode_table::read(id, device, sb, pool)?;
@@ -380,7 +379,7 @@ fn fix_nlinks<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPooll,
     Ok(changed)
 }
 
-fn fix_orphan_list<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPooll, a: &Analysis, report: &mut RepairReport) -> FsResult<bool> {
+fn fix_orphan_list<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool, a: &Analysis, report: &mut RepairReport) -> Result<bool> {
     if !a.orphan_list_broken {
         return Ok(false);
     }
@@ -397,7 +396,7 @@ fn fix_orphan_list<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buf
     Ok(true)
 }
 
-pub fn repair<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPooll) -> FsResult<RepairReport> {
+pub fn repair<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool) -> Result<RepairReport> {
     let mut report = RepairReport::default();
 
     let mut a = analyze(device, sb, pool)?;

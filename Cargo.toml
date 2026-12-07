@@ -3,5 +3,9 @@ name = "file-system-project"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+test-utils = []
+
 [dev-dependencies]
+file-system-project = { path = ".", features = ["test-utils"] }
 proptest = "1"

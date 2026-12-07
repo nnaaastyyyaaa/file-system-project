@@ -1,4 +1,4 @@
-use crate::{error::{FsError, FsResult}, inode::Inode};
+use crate::{error::{FsError, Result}, inode::Inode};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurrentUser {
@@ -12,7 +12,7 @@ pub const R: u16 = 4;
 pub const W: u16 = 2;
 pub const X: u16 = 1;
 
-pub fn check_access(inode: &Inode, curr_user: &CurrentUser, need: u16) -> FsResult<()>{
+pub fn check_access(inode: &Inode, curr_user: &CurrentUser, need: u16) -> Result<()>{
     if curr_user.uid == ROOT_USER.uid {
         return Ok(());
     }

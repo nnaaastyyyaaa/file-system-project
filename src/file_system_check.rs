@@ -1,6 +1,6 @@
 use std::{collections::{HashMap, HashSet, VecDeque}};
 
-use crate::{bitmap::{BITS_PER_BLOCK, count_zero_bits, get_bit}, codec::get_u32, directory, error::{FsError, FsResult}, indirection::{BlockRole, walk_blocks}, inode::Type, inode_table,mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{bitmap::{BITS_PER_BLOCK, count_zero_bits, get_bit}, directory, error::{FsError, Result}, indirection::{BlockRole, walk_blocks}, inode::Type, inode_table,mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 
 fn check_logical(problems: &mut Vec<String>, inode_id: u32, block: u32, logical: u64, max_blocks: u64) {
     if logical >= max_blocks {
@@ -10,7 +10,7 @@ fn check_logical(problems: &mut Vec<String>, inode_id: u32, block: u32, logical:
     }
 }
 
-fn claim_blocks<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &Superblock, inode: &crate::inode::Inode, owners: &mut HashMap<u32, u32>, problems: &mut Vec<String>) -> FsResult<()> {
+fn claim_blocks<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &Superblock, inode: &crate::inode::Inode, owners: &mut HashMap<u32, u32>, problems: &mut Vec<String>) -> Result<()> {
     let max_blocks = inode.size.div_ceil(BLOCK_SIZE as u64);
     let mut owned: Vec<(u32, BlockRole)> = Vec::new();
     walk_blocks(device, pool, inode, &(superblock.data_table_start..superblock.total_blocks), &mut |block, role| owned.push((block, role)))?;
@@ -26,7 +26,7 @@ fn claim_blocks<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &S
     Ok(())
 }
 
-pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &BufferPooll) -> FsResult<Vec<String>>{
+pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &BufferPool) -> Result<Vec<String>>{
     let mut visited:HashSet<u32> = HashSet::new();
     let mut inode_queue:VecDeque<u32> = VecDeque::new();
     let mut inode_nlink_counters:HashMap<u32, u32> = HashMap::new();
@@ -35,16 +35,16 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
 
     inode_queue.push_front(ROOT_INODE);
 
-    while inode_queue.len() != 0 {
+    while !inode_queue.is_empty() {
         let curr_inode_id = inode_queue.pop_front().ok_or(FsError::CORRUPT)?;
         if !visited.insert(curr_inode_id){
             continue;
         }
-        let mut curr_inode = inode_table::read(curr_inode_id, device, superblock, &pool)?;
-        let max_blocks = (curr_inode.size as u64).div_ceil(BLOCK_SIZE as u64);
+        let mut curr_inode = inode_table::read(curr_inode_id, device, superblock, pool)?;
+        let _max_blocks = (curr_inode.size as u64).div_ceil(BLOCK_SIZE as u64);
 
         if curr_inode.inode_type == Type::Dir {
-            let entries = directory::list(device, superblock, &mut curr_inode, &pool)?;
+            let entries = directory::list(device, superblock, &mut curr_inode, pool)?;
             for entry in entries {
                 *inode_nlink_counters.entry(entry.0).or_insert(0) += 1;
                 inode_queue.push_front(entry.0);
@@ -72,7 +72,7 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
         if visited.contains(&cur_orphan) {
             problems.push(format!("inode {} is on the orphan list but still has a directory entry", cur_orphan));
         }
-        let orphan = inode_table::read(cur_orphan, device, superblock, &pool)?;
+        let orphan = inode_table::read(cur_orphan, device, superblock, pool)?;
         if orphan.inode_type == Type::Free {
             problems.push(format!("orphan list points to free inode {}", cur_orphan));
             break;
@@ -144,7 +144,7 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
     }
 
     for item in inode_nlink_counters {
-        let inode = inode_table::read(item.0, device, superblock, &pool)?;
+        let inode = inode_table::read(item.0, device, superblock, pool)?;
         if inode.nlink != item.1 {
             problems.push(format!("inode {}: nlink is {} but {} directory entries point to it", item.0, inode.nlink, item.1));
         }
@@ -167,7 +167,7 @@ mod tests {
     fn new_fs_sized(name: &str, size: u64) -> Fs<FileDevice> {
         let image = temp_image(name);
         let device = FileDevice::create(image.to_str().unwrap(), size).unwrap();
-        Fs::format_fs(device, BufferPooll::new(), Some(128)).unwrap()
+        Fs::format_fs(device, BufferPool::new(), Some(128)).unwrap()
     }
 
     fn new_fs(name: &str) -> Fs<FileDevice> {

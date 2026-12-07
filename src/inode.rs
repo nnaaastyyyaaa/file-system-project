@@ -1,5 +1,5 @@
 use std::time::{SystemTime, UNIX_EPOCH};
-use crate::{codec::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64}, error::{FsError, FsResult}, layout::{INODE_SIZE, INODES_PER_BLOCK}};
+use crate::{codec::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64}, error::{FsError, Result}, layout::{INODE_SIZE, INODES_PER_BLOCK}};
 
 pub const DIRECT_POINTERS:usize = 12;
 
@@ -7,13 +7,23 @@ pub const DIRECT_POINTERS:usize = 12;
 #[repr(u8)]
 pub enum Type { Free = 0, File = 1, Dir = 2, Symlink = 3 }
 
-fn type_from_u8(value: u8) -> FsResult<Type>{
-    match value {
-        0 => Ok(Type::Free),
-        1 => Ok(Type::File),
-        2 => Ok(Type::Dir),
-        3 => Ok(Type::Symlink),
-        _ => Err(FsError::CORRUPT)
+impl TryFrom<u8> for Type {
+    type Error = FsError;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Type::Free),
+            1 => Ok(Type::File),
+            2 => Ok(Type::Dir),
+            3 => Ok(Type::Symlink),
+            _ => Err(FsError::CORRUPT)
+        }
+    }
+}
+
+impl From<Type> for u8 {
+    fn from(value: Type) -> Self {
+        value as u8
     }
 }
 
@@ -58,7 +68,7 @@ impl Inode {
     pub fn encode (&self, buff: &mut [u8; INODE_SIZE]){
         buff.fill(0);
         put_u32(buff, 0, self.id);
-        buff[4] = self.inode_type as u8;
+        buff[4] = u8::from(self.inode_type);
         put_u16(buff, 6,self.mode);
         put_u32(buff, 8, self.uid);
         put_u32(buff, 12, self.gid);
@@ -84,10 +94,10 @@ impl Inode {
         put_u32(buff, 104, self.orphan_next);
     }
 
-    pub fn decode (buff: &[u8; INODE_SIZE]) -> FsResult<Self>{
+    pub fn decode (buff: &[u8; INODE_SIZE]) -> Result<Self>{
         Ok( Self {        
             id: get_u32(buff, 0),
-            inode_type: type_from_u8(buff[4])?,
+            inode_type: Type::try_from(buff[4])?,
             mode: get_u16(buff, 6),
             uid: get_u32(buff, 8),
             gid: get_u32(buff, 12),

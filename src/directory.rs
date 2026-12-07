@@ -1,52 +1,68 @@
-use crate::{dirent::{ENTRY_SIZE, decode_entry, encode_entry}, error::{FsError, FsResult}, file_io::{read_file, write_file}, inode::Inode, mem::BufferPooll, raw_device::{RawDevice}, superblock::{Superblock}};
+use crate::{dirent::{ENTRY_SIZE, decode_entry, encode_entry}, error::{FsError, Result}, file_io::{read_file, write_file}, inode::Inode, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{Superblock}};
 
-pub fn find_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll, name: &str) -> FsResult<(u32, u64)> {
-    let records = inode.size / ENTRY_SIZE as u64;
-
-    for n in 0..records {
-        let pos = n * ENTRY_SIZE as u64;
+fn scan_entries<D: RawDevice>(
+    device: &mut D,
+    superblock: &mut Superblock,
+    inode: &mut Inode,
+    pool: &BufferPool,
+    mut visit: impl FnMut(u64, Option<(u32, String)>) -> bool,
+) -> Result<()> {
+    if !inode.size.is_multiple_of(ENTRY_SIZE as u64) {
+        return Err(FsError::CORRUPT);
+    }
+    let mut start = 0u64;
+    while start < inode.size {
+        let len = (inode.size - start).min(BLOCK_SIZE as u64) as usize;
         let mut buff = pool.take()?;
-        let read = read_file(device, pool, superblock, inode, pos, &mut buff[..ENTRY_SIZE])?;
-        if read != ENTRY_SIZE as u64 {
+        let read = read_file(device, pool, superblock, inode, start, &mut buff[..len])?;
+        if read != len as u64 {
             return Err(FsError::CORRUPT);
         }
-        if let Some((id, file_name)) = decode_entry(&buff[..ENTRY_SIZE])? {
-            if file_name == name {
-                return Ok((id, pos));
+        for (i, entry) in buff[..len].chunks_exact(ENTRY_SIZE).enumerate() {
+            let pos = start + (i * ENTRY_SIZE) as u64;
+            if visit(pos, decode_entry(entry)?) {
+                return Ok(());
             }
         }
+        start += len as u64;
     }
-    Err(FsError::ENOENT)
+    Ok(())
 }
 
-pub fn lookup<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll, name: &str) -> FsResult<u32> {
+pub fn find_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPool, name: &str) -> Result<(u32, u64)> {
+    let mut found = None;
+    scan_entries(device, superblock, inode, pool, |pos, entry| {
+        match entry {
+            Some((id, file_name)) if file_name == name => {
+                found = Some((id, pos));
+                true
+            }
+            _ => false,
+        }
+    })?;
+    found.ok_or(FsError::ENOENT)
+}
+
+pub fn lookup<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPool, name: &str) -> Result<u32> {
     let (id, _pos) = find_entry(device, superblock, inode, pool, name)?;
     Ok(id)
 }
 
-pub fn add_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll, id: u32, name: &str) -> FsResult<()> {
-    match lookup(device, superblock, inode, pool, name) {
-        Err(FsError::ENOENT) => {},
-        Err(e) => return Err(e),
-        _name => {
-            return Err(FsError::EEXIST);
+pub fn add_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPool, id: u32, name: &str) -> Result<()> {
+    let mut free_slot = None;
+    let mut exists = false;
+    scan_entries(device, superblock, inode, pool, |pos, entry| {
+        match entry {
+            Some((_, file_name)) if file_name == name => exists = true,
+            None if free_slot.is_none() => free_slot = Some(pos),
+            _ => {}
         }
+        exists
+    })?;
+    if exists {
+        return Err(FsError::EEXIST);
     }
-
-    let records = inode.size / ENTRY_SIZE as u64;
-    let mut offset = inode.size;
-    let mut chunk = [0; ENTRY_SIZE];
-
-    for n in 0..records{
-       let read_bytes = read_file(device, pool, superblock, inode, n * ENTRY_SIZE as u64, &mut chunk)?;
-       if read_bytes != ENTRY_SIZE as u64 {
-        return Err(FsError::CORRUPT);
-       }
-       if decode_entry(&chunk)?.is_none() {
-        offset = n * ENTRY_SIZE as u64;
-        break;
-       }
-    }
+    let offset = free_slot.unwrap_or(inode.size);
 
     let mut entry_buff = pool.take()?;
     encode_entry(&mut entry_buff[..ENTRY_SIZE], id, name)?;
@@ -59,7 +75,7 @@ pub fn add_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inod
     Ok(())
 }
 
-pub fn remove_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll, name: &str) -> FsResult<u32>{
+pub fn remove_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPool, name: &str) -> Result<u32>{
     if name == "." || name == ".." {
         return Err(FsError::EINVAL)
     }
@@ -77,26 +93,18 @@ pub fn remove_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, i
     Ok(id)
 }
 
-pub fn list<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll) -> FsResult<Vec<(u32, String)>>{
-    let num_records = inode.size / ENTRY_SIZE as u64;
+pub fn list<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPool) -> Result<Vec<(u32, String)>>{
     let mut v: Vec<(u32, String)> = Vec::new();
-
-    for n in 0..num_records {
-        let pos = n * ENTRY_SIZE as u64;
-        let mut buff = pool.take()?;
-        let read = read_file(device, pool, superblock, inode, pos, &mut buff[..ENTRY_SIZE])?;
-        if read != ENTRY_SIZE as u64 {
-            return Err(FsError::CORRUPT);
+    scan_entries(device, superblock, inode, pool, |_, entry| {
+        if let Some(e) = entry {
+            v.push(e);
         }
-        let Some((id, name)) = decode_entry(&buff[..ENTRY_SIZE])? else {
-            continue;
-        };
-        v.push((id, name));
-    }
-     Ok(v)
+        false
+    })?;
+    Ok(v)
 }
 
-pub fn replace_in_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPooll, name: &str, id: u32) -> FsResult<()> {
+pub fn replace_in_entry<D: RawDevice>(device: &mut D, superblock: &mut Superblock, inode: &mut Inode, pool: &BufferPool, name: &str, id: u32) -> Result<()> {
     let (_, pos) = find_entry(device, superblock, inode, pool, name)?;
 
     let mut buff = pool.take()?;

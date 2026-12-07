@@ -1,6 +1,6 @@
-use crate::{alloc::{alloc_block, alloc_inode}, bitmap::{BITS_PER_BLOCK, mark_tail_used}, dirent::{ENTRY_SIZE, encode_entry}, error::{FsError, FsResult}, inode::{Inode, Type, now_ms}, inode_table, layout::Layout, mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{alloc::{alloc_block, alloc_inode}, bitmap::{BITS_PER_BLOCK, mark_tail_used}, dirent::{ENTRY_SIZE, encode_entry}, error::{FsError, Result}, inode::{Inode, Type, now_ms}, inode_table, layout::Layout, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 
-fn init_bitmap<D: RawDevice>(start: u32, blocks: u32, valid_bits: usize, pool: &BufferPooll, device: &mut D) -> FsResult<()>{
+fn init_bitmap<D: RawDevice>(start: u32, blocks: u32, valid_bits: usize, pool: &BufferPool, device: &mut D) -> Result<()>{
     let full_blocks = valid_bits / BITS_PER_BLOCK ;
     let bits_in_not_full = valid_bits % BITS_PER_BLOCK;
     for n in 0..blocks{
@@ -11,12 +11,12 @@ fn init_bitmap<D: RawDevice>(start: u32, blocks: u32, valid_bits: usize, pool: &
         }else{
             mark_tail_used(&mut buff, 0);
         }
-        device.write(start + n, &mut buff)?;
+        device.write(start + n, &buff)?;
     }
     Ok(())
 }
 
-pub fn mkfs<D: RawDevice>(pool: &BufferPooll, device: &mut D, inode_count: Option<u32>) -> FsResult<Superblock>{
+pub fn mkfs<D: RawDevice>(pool: &BufferPool, device: &mut D, inode_count: Option<u32>) -> Result<Superblock>{
     let size = device.total_blocks() as u64 * BLOCK_SIZE as u64;
     let layout = Layout::compute(size, inode_count)?;
     let mut superblock = Superblock::new(&layout);
@@ -72,7 +72,7 @@ mod tests {
     fn superblock_returned_as_valid_after_mkfs(){
         let image = temp_image("superblock_returned_as_valid_after_mkfs");
         let mut file_device = FileDevice::create(image.to_str().unwrap(), 64 * MIB).unwrap();
-        let pool = BufferPooll::new();
+        let pool = BufferPool::new();
         let superblock = mkfs(&pool, &mut file_device, None).unwrap();
 
         assert_eq!(superblock.free_inodes , superblock.total_inodes - 1);
@@ -85,7 +85,7 @@ mod tests {
     fn root_dir_has_dot_and_dotdot(){
         let image = temp_image("root_dir_has_dot_and_dotdot");
         let mut file_device = FileDevice::create(image.to_str().unwrap(), 64 * MIB).unwrap();
-        let pool = BufferPooll::new();
+        let pool = BufferPool::new();
         let superblock = mkfs(&pool, &mut file_device, None).unwrap();
         let inode = inode_table::read(1, &mut file_device, &superblock, &pool).unwrap();
 
@@ -105,7 +105,7 @@ mod tests {
     fn bitmap_tails_are_marked_used(){
         let image = temp_image("bitmap_tails_are_marked_used");
         let mut file_device = FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap();
-        let pool = BufferPooll::new();
+        let pool = BufferPool::new();
         let superblock = mkfs(&pool, &mut file_device, Some(100)).unwrap();
 
         let mut buff = pool.take().unwrap();
@@ -113,7 +113,7 @@ mod tests {
 
         assert_eq!(count_zero_bits(&buff) as u32, superblock.total_inodes - 1);
         assert!(!get_bit(&buff, (superblock.total_inodes - 1 )as usize));
-        assert!(get_bit(&buff, (BITS_PER_BLOCK - 1 )as usize));
+        assert!(get_bit(&buff, BITS_PER_BLOCK - 1));
         assert!(get_bit(&buff, (superblock.total_inodes )as usize));
         
         drop(buff);
@@ -122,33 +122,37 @@ mod tests {
 
     #[test]
     fn mkfs_resets_old(){
-        {
-            let image = temp_image("mkfs_resets_old");
-            let mut file_device = FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap();
-            let pool = BufferPooll::new();
+        let image = temp_image("mkfs_resets_old");
+        let path = image.to_str().unwrap();
+        let (dirty, inode_bitmap) = {
+            let mut file_device = FileDevice::create(path, 4 * MIB).unwrap();
+            let pool = BufferPool::new();
             let superblock = mkfs(&pool, &mut file_device, Some(100)).unwrap();
-
+            let dirty = superblock.inode_table_start + superblock.inode_table_blocks - 1;
             let mut buff = pool.take().unwrap();
             buff.fill(0xff);
+            file_device.write(dirty, &buff).unwrap();
+            file_device.write(superblock.inode_bitmap_blocks_start, &buff).unwrap();
+            (dirty, superblock.inode_bitmap_blocks_start)
+        };
 
-            file_device.write(superblock.data_table_start + 1, &buff).unwrap();
-        }
-
-        let image = temp_image("mkfs_test");
-        let mut file_device = FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap();
-        let pool = BufferPooll::new();
+        let mut file_device = FileDevice::open(path).unwrap();
+        let pool = BufferPool::new();
         let superblock = mkfs(&pool, &mut file_device, Some(100)).unwrap();
-        let mut buff = pool.take().unwrap();
-        file_device.read(superblock.data_table_start + 1, &mut buff).unwrap();
+        assert_eq!(superblock.inode_table_start + superblock.inode_table_blocks - 1, dirty);
 
-        assert!(buff.iter().all(|&b| b == 0));
+        let mut buff = pool.take().unwrap();
+        file_device.read(dirty, &mut buff).unwrap();
+        assert!(buff.iter().all(|&b| b == 0), "old inode-table block must be zeroed");
+        file_device.read(inode_bitmap, &mut buff).unwrap();
+        assert_eq!(count_zero_bits(&buff) as u32, superblock.total_inodes - 1, "only the root inode is used");
     }
 
     #[test]
     fn too_small_image_returns_err(){
         let image = temp_image("too_small_image_returns_err");
         let mut file_device = FileDevice::create(image.to_str().unwrap(), MIB).unwrap();
-        let pool = BufferPooll::new();
+        let pool = BufferPool::new();
         assert_eq!(mkfs(&pool, &mut file_device, Some(100)), Err(FsError::EINVAL));
     }
 
@@ -156,7 +160,7 @@ mod tests {
     fn root_inode_is_described_correctly(){
         let image = temp_image("root_inode_is_described_correctly");
         let mut device = FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap();
-        let pool = BufferPooll::new();
+        let pool = BufferPool::new();
         let superblock = mkfs(&pool, &mut device, None).unwrap();
 
         let root = inode_table::read(ROOT_INODE, &mut device, &superblock, &pool).unwrap();
@@ -172,7 +176,7 @@ mod tests {
     fn init_bitmap_fills_every_block_at_the_right_place(){
         let image = temp_image("init_bitmap_fills_every_block");
         let mut device = FileDevice::create(image.to_str().unwrap(), MIB).unwrap();
-        let pool = BufferPooll::new();
+        let pool = BufferPool::new();
 
         init_bitmap(4, 3, 10, &pool, &mut device).unwrap();
 

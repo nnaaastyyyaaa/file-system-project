@@ -1,7 +1,7 @@
 use file_system_project::{
     counting_alloc::{CountingAlloc, live_bytes, peak_bytes, reset_peak},
     fs::Fs,
-    mem::{BufferPooll, MEMORY_BUDGET, POOLL_BUFFERS},
+    mem::{BufferPool, MEMORY_BUDGET, POOL_BUFFERS},
     perm::{R, W},
     raw_device::{BLOCK_SIZE, FileDevice},
     test_utils::{MIB, temp_image},
@@ -13,19 +13,19 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 fn setup_with(name: &str, size: u64, inodes: Option<u32>) -> Fs<FileDevice> {
     let image = temp_image(name);
     let device = FileDevice::create(image.to_str().unwrap(), size).unwrap();
-    Fs::format_fs(device, BufferPooll::new(), inodes).unwrap()
+    Fs::format_fs(device, BufferPool::new(), inodes).unwrap()
 }
 
 fn mount_cost(name: &str, size: u64) -> isize {
     let image = temp_image(name);
     let path = image.to_str().unwrap();
     let device = FileDevice::create(path, size).unwrap();
-    let fs = Fs::format_fs(device, BufferPooll::new(), None).unwrap();
+    let fs = Fs::format_fs(device, BufferPool::new(), None).unwrap();
     fs.unmount().unwrap();
 
     let device = FileDevice::open(path).unwrap();
     let before = live_bytes();
-    let fs = Fs::mount(device, BufferPooll::new()).unwrap();
+    let fs = Fs::mount(device, BufferPool::new()).unwrap();
     let after = live_bytes();
     drop(fs);
     after - before
@@ -51,13 +51,13 @@ fn scenario_cost(name: &str, size: u64) -> (isize, isize) {
     let image = temp_image(name);
     let path = image.to_str().unwrap();
     let device = FileDevice::create(path, size).unwrap();
-    let fs = Fs::format_fs(device, BufferPooll::new(), None).unwrap();
+    let fs = Fs::format_fs(device, BufferPool::new(), None).unwrap();
     fs.unmount().unwrap();
 
     let device = FileDevice::open(path).unwrap();
     let before = live_bytes();
     reset_peak();
-    let mut fs = Fs::mount(device, BufferPooll::new()).unwrap();
+    let mut fs = Fs::mount(device, BufferPool::new()).unwrap();
 
     fs.mkdir("d", 0o755).unwrap();
     fs.create_file("d/f", 0o644).unwrap();
@@ -142,7 +142,7 @@ fn memory_budget_holds_after_heavy_ops() {
     fs.unlink("big").unwrap();
 
     assert_eq!(fs.pool.in_use(), 0);
-    assert!(fs.pool.peak_in_use() <= POOLL_BUFFERS);
+    assert!(fs.pool.peak_in_use() <= POOL_BUFFERS);
     assert!(fs.pool.peak_bytes() <= MEMORY_BUDGET);
     assert_eq!(fs.pool.allocated_bytes(), MEMORY_BUDGET);
     println!("peak pool buffers: {}", fs.pool.peak_in_use());

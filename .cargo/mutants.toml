@@ -9,9 +9,9 @@ exclude_globs = [
 
 exclude_re = [
     "impl Debug",
-    "BufferPooll::peak_in_use",
-    "BufferPooll::peak_bytes",
-    "BufferPooll::reset_peak",
+    "BufferPool::peak_in_use",
+    "BufferPool::peak_bytes",
+    "BufferPool::reset_peak",
 ]
 
 timeout_multiplier = 3.0

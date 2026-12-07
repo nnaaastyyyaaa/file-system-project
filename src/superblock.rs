@@ -1,4 +1,4 @@
-use crate::{bitmap::BITS_PER_BLOCK, codec::{get_u32, put_u32}, error::{FsError, FsResult}, layout::{INODES_PER_BLOCK, Layout}, raw_device::{BLOCK, BLOCK_SIZE}};
+use crate::{bitmap::BITS_PER_BLOCK, codec::{get_u32, put_u32}, error::{FsError, Result}, layout::{INODES_PER_BLOCK, Layout}, raw_device::{Block, BLOCK_SIZE}};
 
 pub const MAGIC: u32 = 0x5253_4653;
 pub const ROOT_INODE: u32 = 1;
@@ -56,7 +56,7 @@ impl Superblock{
         }
     }
 
-    pub fn encode(&self, buff: &mut BLOCK){
+    pub fn encode(&self, buff: &mut Block){
         buff.fill(0);
         put_u32(buff, 0, self.magic);
         put_u32(buff, 4, self.block_size);
@@ -81,7 +81,7 @@ impl Superblock{
         put_u32(buff, 80, self.orphan_head);
     }
 
-    pub fn decode(buff: &BLOCK)-> FsResult<Self>{
+    pub fn decode(buff: &Block)-> Result<Self>{
         let magic = get_u32(buff,0);
         let block_size = get_u32(buff, 4);
 
@@ -114,7 +114,7 @@ impl Superblock{
         })
     }
 
-    pub fn validate(&self, device_blocks: u32) -> FsResult<()> {
+    pub fn validate(&self, device_blocks: u32) -> Result<()> {
         let sum = |a: u32, b: u32| a as u64 + b as u64;
 
         let zones_ok = self.journal_start == 1

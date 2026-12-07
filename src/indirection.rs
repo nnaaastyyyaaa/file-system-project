@@ -1,9 +1,9 @@
 use std::ops::Range;
 
-use crate::{alloc::{alloc_block, free_block}, codec::{get_u32, put_u32}, error::{FsError, FsResult}, inode::Inode, mem::BufferPooll, raw_device::{BLOCK_SIZE, RawDevice}, superblock::Superblock};
+use crate::{alloc::{alloc_block, free_block}, codec::{get_u32, put_u32}, error::{FsError, Result}, inode::{DIRECT_POINTERS, Inode}, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::Superblock};
 
-pub const POINTERS_PER_BLOCK: u32 = BLOCK_SIZE as u32 / 4;
-const DIRECT_END: u32 = 12;
+pub const POINTERS_PER_BLOCK: u32 = (BLOCK_SIZE / size_of::<u32>()) as u32;
+const DIRECT_END: u32 = DIRECT_POINTERS as u32;
 pub const SINGLE_INDIRECT_END: u32 = DIRECT_END + POINTERS_PER_BLOCK;
 pub const DOUBLE_INDIRECT_END: u32 = SINGLE_INDIRECT_END + POINTERS_PER_BLOCK * POINTERS_PER_BLOCK;
 pub const MAX_BLOCKS: u32 = DOUBLE_INDIRECT_END + POINTERS_PER_BLOCK * POINTERS_PER_BLOCK * POINTERS_PER_BLOCK;
@@ -16,7 +16,7 @@ pub enum BlockRole {
 }
 
 
-fn resolve_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, root: &mut u32, levels: u32, mut index: u32, allocate: bool) -> FsResult<u32> {
+fn resolve_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, root: &mut u32, levels: u32, mut index: u32, allocate: bool) -> Result<u32> {
     if *root == 0 {
         if !allocate {
             return Ok(0);
@@ -47,7 +47,7 @@ fn resolve_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock:
     Ok(current)
 }
 
-pub fn resolve_block<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, inode: &mut Inode, allocate: bool, block: u32) -> FsResult<u32>{
+pub fn resolve_block<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, inode: &mut Inode, allocate: bool, block: u32) -> Result<u32>{
     match block {
         0..DIRECT_END => {
             let n = inode.direct[block as usize];
@@ -86,7 +86,7 @@ pub fn resolve_block<D: RawDevice>(device: &mut D, pool: &BufferPooll, superbloc
     }
 }
 
-fn free_subtree<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, block: u32, level: u32, from: u32) -> FsResult<bool> {
+fn free_subtree<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, block: u32, level: u32, from: u32) -> Result<bool> {
     if level == 0 {
         free_block(superblock, block, pool, device)?;
         return Ok(true);
@@ -121,14 +121,14 @@ fn free_subtree<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &m
     Ok(false)
 }
 
-fn free_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, root: &mut u32, levels: u32, from: u32) -> FsResult<()> {
+fn free_tree<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, root: &mut u32, levels: u32, from: u32) -> Result<()> {
     if *root != 0 && free_subtree(device, pool, superblock, *root, levels, from)? {
         *root = 0;
     }
     Ok(())
 }
 
-pub fn free_blocks_from<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, inode: &mut Inode,  from: u32) -> FsResult<()>{
+pub fn free_blocks_from<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, inode: &mut Inode,  from: u32) -> Result<()>{
     if from >= MAX_BLOCKS {
         return Ok(());
     }
@@ -159,7 +159,7 @@ pub fn free_blocks_from<D: RawDevice>(device: &mut D, pool: &BufferPooll, superb
 }
 
 
-fn last_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, block: u32, level: u32) -> FsResult<Option<u64>> {
+fn last_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPool, block: u32, level: u32) -> Result<Option<u64>> {
     let span = (POINTERS_PER_BLOCK as u64).pow(level - 1);
     let mut buff = pool.take()?;
     device.read(block, &mut buff)?;
@@ -179,18 +179,17 @@ fn last_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, block: u32, le
     Ok(None)
 }
 
-pub fn last_allocated_block<D: RawDevice>(device: &mut D, pool: &BufferPooll, inode: &Inode) -> FsResult<Option<u64>> {
+pub fn last_allocated_block<D: RawDevice>(device: &mut D, pool: &BufferPool, inode: &Inode) -> Result<Option<u64>> {
     let trees = [
         (inode.triple_indirect, 3, DOUBLE_INDIRECT_END as u64),
         (inode.double_indirect, 2, SINGLE_INDIRECT_END as u64),
         (inode.single_indirect, 1, DIRECT_END as u64),
     ];
     for (root, levels, base) in trees {
-        if root != 0 {
-            if let Some(local) = last_in_tree(device, pool, root, levels)? {
+        if root != 0
+            && let Some(local) = last_in_tree(device, pool, root, levels)? {
                 return Ok(Some(base + local));
             }
-        }
     }
     for n in (0..DIRECT_END as usize).rev() {
         if inode.direct[n] != 0 {
@@ -200,7 +199,7 @@ pub fn last_allocated_block<D: RawDevice>(device: &mut D, pool: &BufferPooll, in
     Ok(None)
 }
 
-fn clear_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, block: u32, level: u32, target: u32) -> FsResult<bool> {
+fn clear_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPool, block: u32, level: u32, target: u32) -> Result<bool> {
     let mut buff = pool.take()?;
     device.read(block, &mut buff)?;
 
@@ -221,7 +220,7 @@ fn clear_in_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, block: u32, l
     Ok(false)
 }
 
-pub fn clear_block_ref<D: RawDevice>(device: &mut D, pool: &BufferPooll, inode: &mut Inode, target: u32) -> FsResult<bool> {
+pub fn clear_block_ref<D: RawDevice>(device: &mut D, pool: &BufferPool, inode: &mut Inode, target: u32) -> Result<bool> {
     for n in 0..DIRECT_END as usize {
         if inode.direct[n] == target {
             inode.direct[n] = 0;
@@ -249,7 +248,7 @@ pub fn clear_block_ref<D: RawDevice>(device: &mut D, pool: &BufferPooll, inode: 
     Ok(false)
 }
 
-fn walk_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, block: u32, level: u32, first_logical: u64, valid: &Range<u32>, visit: &mut dyn FnMut(u32, BlockRole)) -> FsResult<()> {
+fn walk_tree<D: RawDevice>(device: &mut D, pool: &BufferPool, block: u32, level: u32, first_logical: u64, valid: &Range<u32>, visit: &mut dyn FnMut(u32, BlockRole)) -> Result<()> {
     visit(block, BlockRole::Pointer);
     if !valid.contains(&block) {
         return Ok(());
@@ -274,7 +273,7 @@ fn walk_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, block: u32, level
     Ok(())
 }
 
-pub fn walk_blocks<D: RawDevice>(device: &mut D, pool: &BufferPooll, inode: &Inode, valid: &Range<u32>, visit: &mut dyn FnMut(u32, BlockRole)) -> FsResult<()> {
+pub fn walk_blocks<D: RawDevice>(device: &mut D, pool: &BufferPool, inode: &Inode, valid: &Range<u32>, visit: &mut dyn FnMut(u32, BlockRole)) -> Result<()> {
     for n in 0..DIRECT_END as usize {
         if inode.direct[n] != 0 {
             visit(inode.direct[n], BlockRole::Data(n as u64));
@@ -508,10 +507,10 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         }
 
         free_blocks_from(&mut file_device, &pool, &mut superblock, &mut inode, 13).unwrap();
-        let n = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 12 as u32).unwrap();
+        let n = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 12_u32).unwrap();
         assert!(n > superblock.data_table_start);
 
-        let b = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 11 as u32).unwrap();
+        let b = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 11_u32).unwrap();
         assert!(b > superblock.data_table_start);
 
         assert_eq!(pool.in_use(), 0);
@@ -520,13 +519,17 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
     #[test]
     fn free_from_12_drops_single_indirect(){
         let (mut file_device, pool, mut superblock) = full_image("free_from_12", 4*MIB);
-        let mut inode = inode(2);
+        let mut inode = crate::inode::Inode::empty(2);
+        let free_before = superblock.free_blocks;
 
-        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 12 as u32).unwrap();
-        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 13 as u32).unwrap();
+        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 12_u32).unwrap();
+        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 13_u32).unwrap();
+        assert_ne!(inode.single_indirect, 0, "the test must start with a real single-indirect block");
+        assert_eq!(superblock.free_blocks, free_before - 3);
 
         free_blocks_from(&mut file_device, &pool, &mut superblock, &mut inode, 12).unwrap();
         assert_eq!(inode.single_indirect, 0);
+        assert_eq!(superblock.free_blocks, free_before, "the pointer block and both data blocks are freed");
         assert_eq!(pool.in_use(), 0);
     }
 
@@ -543,8 +546,8 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
         free_blocks_from(&mut file_device, &pool, &mut superblock, &mut inode, 5).unwrap();
         assert_eq!(inode.single_indirect, 0);
-        assert!(resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 4 as u32).unwrap() > superblock.data_table_start);
-        assert_eq!(resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 5 as u32).unwrap(), 0);
+        assert!(resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 4_u32).unwrap() > superblock.data_table_start);
+        assert_eq!(resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 5_u32).unwrap(), 0);
         assert_eq!(pool.in_use(), 0);
     }
 
@@ -573,7 +576,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
             inode.direct[n] = 0;
         }
 
-        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 14 as u32).unwrap();
+        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 14_u32).unwrap();
         assert_eq!(free_blocks_from(&mut file_device, &pool, &mut superblock, &mut inode, 14), Ok(()));
         assert_eq!(free_blocks_from(&mut file_device, &pool, &mut superblock, &mut inode, 14), Ok(()));
         assert_eq!(pool.in_use(), 0);
@@ -591,7 +594,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         }
 
         free_blocks_from(&mut file_device, &pool, &mut superblock, &mut inode, 14).unwrap();
-        let n = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 15 as u32).unwrap();
+        let n = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 15_u32).unwrap();
         assert!(n > superblock.data_table_start);
         assert_eq!(pool.in_use(), 0);
     }
@@ -850,7 +853,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         }).unwrap();
         data.sort();
 
-        let expected: Vec<(u64, u32)> = wanted.iter().zip(&physical).map(|(l, p)| (*l as u64, *p)).collect();
+        let _expected: Vec<(u64, u32)> = wanted.iter().zip(&physical).map(|(l, p)| (*l as u64, *p)).collect();
         assert_eq!(pointers, 1 + 2 + 3 + 2);
         assert_eq!(pool.in_use(), 0);
     }

@@ -1,6 +1,7 @@
 use std::io;
 
 #[derive(Debug, PartialEq)]
+#[non_exhaustive]
 pub enum FsError{
     EEXIST,
     ENOENT,
@@ -15,6 +16,7 @@ pub enum FsError{
     EINVAL,
     ELOOP,
     ENAMETOOLONG,
+    EROFS,
     FAULTYCRASH,
     CORRUPT,
     TXFULL,
@@ -23,7 +25,7 @@ pub enum FsError{
     Io(io::ErrorKind),
 }
 
-pub type FsResult<T> = Result<T, FsError>;
+pub type Result<T> = std::result::Result<T, FsError>;
 
 impl From<io::Error> for FsError {
     fn from(e: io::Error) -> Self{

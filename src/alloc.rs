@@ -1,7 +1,7 @@
-use crate::{bitmap::{BITS_PER_BLOCK, find_zero_bit, get_bit, set_bit}, error::{FsError, FsResult}, mem::BufferPooll, raw_device::{ RawDevice}, superblock::{ Superblock}};
+use crate::{bitmap::{BITS_PER_BLOCK, find_zero_bit, get_bit, set_bit}, error::{FsError, Result}, mem::BufferPool, raw_device::{ RawDevice}, superblock::{ Superblock}};
 
-fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u32, pool: &BufferPooll, device: &mut D) -> FsResult<u32>{
-    if bitmap_blocks <= 0 { 
+fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u32, pool: &BufferPool, device: &mut D) -> Result<u32>{
+    if bitmap_blocks == 0 { 
         return Err(FsError::EINVAL)
     };
 
@@ -24,8 +24,8 @@ fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u3
     Err(FsError::ENOSPC)
 }
 
-fn free_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, bit: u32, pool: &BufferPooll, device: &mut D) -> FsResult<()>{
-    let block = (bit / BITS_PER_BLOCK as u32) as u32;
+fn free_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, bit: u32, pool: &BufferPool, device: &mut D) -> Result<()>{
+    let block = bit / BITS_PER_BLOCK as u32;
     if block >= bitmap_blocks { 
         return Err(FsError::EINVAL) 
     };
@@ -46,7 +46,7 @@ fn free_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, bit: u32, pool: 
     Ok(())
 }
 
-pub fn alloc_inode<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPooll, device: &mut D)-> FsResult<u32>{
+pub fn alloc_inode<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPool, device: &mut D)-> Result<u32>{
     let bit = alloc_bit(superblock.inode_bitmap_blocks_start, superblock.inode_bitmap_blocks, &mut superblock.inode_cursor, pool, device)?;
     superblock.free_inodes = superblock.free_inodes.checked_sub(1).ok_or(FsError::CORRUPT)?;
     
@@ -59,7 +59,7 @@ pub fn alloc_inode<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPooll
     Ok(bit + 1)
 }
 
-pub fn alloc_block<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPooll, device: &mut D)-> FsResult<u32>{
+pub fn alloc_block<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPool, device: &mut D)-> Result<u32>{
     if superblock.free_blocks == 0 { 
         return Err(FsError::ENOSPC) 
     }
@@ -81,7 +81,7 @@ pub fn alloc_block<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPooll
     Ok(shift)
 }
 
-pub fn free_inode<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&BufferPooll, device: &mut D) -> FsResult<()>{
+pub fn free_inode<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&BufferPool, device: &mut D) -> Result<()>{
     if bit < 1 || bit > superblock.total_inodes { 
         return Err(FsError::EINVAL) 
     };
@@ -90,12 +90,12 @@ pub fn free_inode<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&Buf
 
     let mut buff = pool.take()?;
     superblock.encode(&mut buff);
-    device.write(0, & mut buff)?;
+    device.write(0, &buff)?;
     drop(buff);
     Ok(())
 }
 
-pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&BufferPooll, device: &mut D) -> FsResult<()>{
+pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&BufferPool, device: &mut D) -> Result<()>{
     if bit < superblock.data_table_start || bit >= superblock.total_blocks { 
         return Err(FsError::EINVAL) 
     };
@@ -105,7 +105,7 @@ pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&Buf
 
     let mut buff = pool.take()?;
     superblock.encode(&mut buff);
-    device.write(0, & mut buff)?;
+    device.write(0, &buff)?;
     drop(buff);
     Ok(())
 }

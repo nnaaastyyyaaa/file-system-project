@@ -1,20 +1,20 @@
 use file_system_project::{
-    directory::{list, lookup}, dirent::ENTRY_SIZE, error::{FsError, FsResult},
+    directory::{list, lookup}, dirent::ENTRY_SIZE, error::{FsError, Result},
     file_system_check::fsck, fs::{Fs, MAX_OPEN_FILES, OpenedFile}, file_io::read_file, inode::Type, inode_table,
-    journal::{Journal, commit_block, image_block}, mem::BufferPooll,
-    perm::{CurrentUser, R, ROOT_USER, W, X}, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice},
+    journal::{Journal, image_block}, mem::BufferPool,
+    perm::{CurrentUser, R, ROOT_USER, W, X}, raw_device::{Block, BLOCK_SIZE, FileDevice, RawDevice},
     superblock::{ROOT_INODE, Superblock},
-    test_utils::{MIB, mk_node_tree, temp_image},
+    test_utils::{MIB, mk_node_tree, temp_image}
 };
 
 const USER: CurrentUser = CurrentUser { uid: 1000, gid: 1000 };
 
 const OTHER: CurrentUser = CurrentUser { uid: 2000, gid: 2000 };
 
-fn try_setup(name: &str, size: u64, inodes: Option<u32>) -> FsResult<Fs<FileDevice>> {
+fn try_setup(name: &str, size: u64, inodes: Option<u32>) -> Result<Fs<FileDevice>> {
     let image = temp_image(name);
     let device = FileDevice::create(image.to_str().unwrap(), size).unwrap();
-    Fs::format_fs(device, BufferPooll::new(), inodes)
+    Fs::format_fs(device, BufferPool::new(), inodes)
 }
 
 fn setup_with(name: &str, size: u64, inodes: Option<u32>) -> Fs<FileDevice> {
@@ -35,12 +35,12 @@ fn assert_clean(fs: &mut Fs<FileDevice>) {
     assert_eq!(fs.pool.in_use(), 0);
 }
 
-fn remount(name: &str) -> FsResult<Fs<FileDevice>> {
+fn remount(name: &str) -> Result<Fs<FileDevice>> {
     let image = temp_image(name);
-    Fs::mount(FileDevice::open(image.to_str().unwrap()).unwrap(), BufferPooll::new())
+    Fs::mount(FileDevice::open(image.to_str().unwrap()).unwrap(), BufferPool::new())
 }
 
-fn raw_block(name: &str, n: u32) -> BLOCK {
+fn raw_block(name: &str, n: u32) -> Block {
     let image = temp_image(name);
     let mut d = FileDevice::open(image.to_str().unwrap()).unwrap();
     let mut b = [0u8; BLOCK_SIZE];
@@ -54,18 +54,18 @@ fn raw_sb(name: &str) -> Superblock {
 
 fn image_with_pending_tx(name: &str, clean: bool) -> (u32, Superblock) {
     let fs = setup(name);
-    let sb = fs.superblock.clone();
+    let sb = fs.superblock;
     let dev = fs.unmount().unwrap();
     let target = sb.data_table_start + 3;
 
-    let pool = BufferPooll::new();
+    let pool = BufferPool::new();
     let mut j = Journal::new(dev, sb.journal_start, sb.journal_blocks, &pool).unwrap();
     j.begin().unwrap();
     j.write(target, &[0xABu8; BLOCK_SIZE]).unwrap();
     j.write_log(&pool).unwrap();
 
     if !clean {
-        let mut s = sb.clone();
+        let mut s = sb;
         s.clean_unmount = 0;
         let mut buff = [0u8; BLOCK_SIZE];
         s.encode(&mut buff);
@@ -1829,7 +1829,7 @@ fn transaction_is_closed_after_success_and_after_error(){
 fn failed_operation_restores_superblock_in_memory_and_leaves_disk_clean(){
     let mut fs = setup("failed_operation_restores_superblock");
     fs.create_file("a", 0o644).unwrap();
-    let sb_before = fs.superblock.clone();
+    let sb_before = fs.superblock;
 
     assert_eq!(fs.create_file(&"n".repeat(60), 0o644), Err(FsError::ENAMETOOLONG));
     assert_eq!(fs.symlink("t", &"n".repeat(60)), Err(FsError::ENAMETOOLONG));
@@ -2097,7 +2097,7 @@ fn data_survives_unmount_and_mount(){
     fs.write_fd(fd, b"hello").unwrap();
     fs.close_fd(fd).unwrap();
     fs.symlink("/d/f", "sl").unwrap();
-    let sb_before = fs.superblock.clone();
+    let sb_before = fs.superblock;
     drop(fs.unmount().unwrap());
 
     let mut fs = remount(name).unwrap();
@@ -2119,7 +2119,7 @@ fn mount_twice_in_a_row_is_stable(){
     drop(fs.unmount().unwrap());
 
     let fs = remount(name).unwrap();
-    let sb1 = fs.superblock.clone();
+    let sb1 = fs.superblock;
     drop(fs.unmount().unwrap());
 
     let mut fs = remount(name).unwrap();
@@ -2237,22 +2237,22 @@ fn mount_discards_transaction_with_bad_checksum(){
 fn mount_uses_superblock_written_by_replay(){
     let name = "mount_superblock_from_replay";
     let fs = setup(name);
-    let sb = fs.superblock.clone();
+    let sb = fs.superblock;
     let dev = fs.unmount().unwrap();
 
-    let mut changed = sb.clone();
+    let mut changed = sb;
     changed.free_blocks = sb.free_blocks - 5;
     changed.clean_unmount = 0;
     let mut image = [0u8; BLOCK_SIZE];
     changed.encode(&mut image);
 
-    let pool = BufferPooll::new();
+    let pool = BufferPool::new();
     let mut j = Journal::new(dev, sb.journal_start, sb.journal_blocks, &pool).unwrap();
     j.begin().unwrap();
     j.write(0, &image).unwrap();
     j.write_log(&pool).unwrap();
 
-    let mut old = sb.clone();
+    let mut old = sb;
     old.clean_unmount = 0;
     let mut buff = [0u8; BLOCK_SIZE];
     old.encode(&mut buff);

@@ -1,14 +1,14 @@
-use crate::raw_device::{BLOCK, BLOCK_SIZE};
+use crate::raw_device::{Block, BLOCK_SIZE};
 
 pub const BITS_PER_BLOCK: usize= BLOCK_SIZE * 8;
 
-pub fn get_bit(block: &BLOCK, bit: usize) -> bool{
+pub fn get_bit(block: &Block, bit: usize) -> bool{
     let b = block[bit / 8];
     let mask = 1u8 <<(bit % 8);
     b & mask != 0
 }
 
-pub fn set_bit(block: &mut BLOCK, bit: usize, value: bool){
+pub fn set_bit(block: &mut Block, bit: usize, value: bool){
     let b = block[bit / 8];
     let shift = bit % 8;
     let mask = 1u8 << shift;
@@ -16,17 +16,17 @@ pub fn set_bit(block: &mut BLOCK, bit: usize, value: bool){
     block[bit / 8] = new_byte;
 }
 
-pub fn count_zero_bits(block: &BLOCK) -> usize{
+pub fn count_zero_bits(block: &Block) -> usize{
     block.iter().map(| &b | b.count_zeros() as usize ).sum()
 }
 
-pub fn mark_tail_used(block: &mut BLOCK, valid_bits: usize){
+pub fn mark_tail_used(block: &mut Block, valid_bits: usize){
     for n in valid_bits..BITS_PER_BLOCK{
         set_bit(block, n, true);
     }
 }
 
-pub fn find_zero_bit(block: &BLOCK, start:usize) -> Option<usize>{
+pub fn find_zero_bit(block: &Block, start:usize) -> Option<usize>{
     let normalized_start = start % BITS_PER_BLOCK;
     for n in normalized_start..BITS_PER_BLOCK{
         let bit = get_bit(block, n);
@@ -52,29 +52,29 @@ mod tests{
         let mut buff = [0u8; BLOCK_SIZE];
 
         set_bit(&mut buff, 0, true);
-        assert_eq!(get_bit(&buff, 0), true);
+        assert!(get_bit(&buff, 0));
         set_bit(&mut buff, 0, false);
-        assert_eq!(get_bit(&buff, 0), false);
+        assert!(!get_bit(&buff, 0));
 
         set_bit(&mut buff, 7, true);
-        assert_eq!(get_bit(&buff, 7), true);
+        assert!(get_bit(&buff, 7));
         set_bit(&mut buff, 7, false);
-        assert_eq!(get_bit(&buff, 7), false);
+        assert!(!get_bit(&buff, 7));
 
         set_bit(&mut buff, 8, true);
-        assert_eq!(get_bit(&buff, 8), true);
+        assert!(get_bit(&buff, 8));
         set_bit(&mut buff, 8, false);
-        assert_eq!(get_bit(&buff, 8), false);
+        assert!(!get_bit(&buff, 8));
 
         set_bit(&mut buff, 100, true);
-        assert_eq!(get_bit(&buff, 100), true);
+        assert!(get_bit(&buff, 100));
         set_bit(&mut buff, 100, false);
-        assert_eq!(get_bit(&buff, 100), false);
+        assert!(!get_bit(&buff, 100));
 
         set_bit(&mut buff, BITS_PER_BLOCK - 1, true);
-        assert_eq!(get_bit(&buff, BITS_PER_BLOCK - 1), true);
+        assert!(get_bit(&buff, BITS_PER_BLOCK - 1));
         set_bit(&mut buff, BITS_PER_BLOCK - 1, false);
-        assert_eq!(get_bit(&buff, BITS_PER_BLOCK - 1), false);
+        assert!(!get_bit(&buff, BITS_PER_BLOCK - 1));
     }
 
     #[test]
@@ -126,11 +126,11 @@ mod tests{
 
         set_bit(&mut buff, 5, true);
         set_bit(&mut buff, 5, true);
-        assert_eq!(get_bit(&buff, 5), true);
+        assert!(get_bit(&buff, 5));
 
         set_bit(&mut buff, 5, false);
         set_bit(&mut buff, 5, false);
-        assert_eq!(get_bit(&buff, 5), false);
+        assert!(!get_bit(&buff, 5));
 
         buff[0] = 0b1010_1010;
         set_bit(&mut buff, 1, true);

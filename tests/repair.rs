@@ -5,7 +5,7 @@ use file_system_project::{
     fs::Fs,
     inode::Type,
     inode_table,
-    mem::BufferPooll,
+    mem::BufferPool,
     perm::R,
     raw_device::{BLOCK_SIZE, FileDevice, RawDevice},
     test_utils::{MIB, temp_image},
@@ -14,7 +14,7 @@ use file_system_project::{
 fn setup(name: &str) -> Fs<FileDevice> {
     let image = temp_image(name);
     let device = FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap();
-    Fs::format_fs(device, BufferPooll::new(), None).unwrap()
+    Fs::format_fs(device, BufferPool::new(), None).unwrap()
 }
 
 fn problems(fs: &mut Fs<FileDevice>) -> Vec<String> {
@@ -300,7 +300,7 @@ fn repair_is_idempotent_and_survives_remount() {
     assert!(second.actions.is_empty(), "{:?}", second.actions);
 
     let dev = fs.unmount().unwrap();
-    let mut fs = Fs::mount(dev, BufferPooll::new()).unwrap();
+    let mut fs = Fs::mount(dev, BufferPool::new()).unwrap();
     assert_clean(&mut fs);
     assert_eq!(fs.read("a", 0, 1).unwrap(), vec![1u8]);
     fs.unlink("b").unwrap();

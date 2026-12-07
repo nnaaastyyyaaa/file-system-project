@@ -1,6 +1,8 @@
-use crate::{directory::lookup, error::{FsError, FsResult}, file_io::read_file, inode::{Inode, Type}, inode_table, mem::BufferPooll, perm::{CurrentUser, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{directory::lookup, error::{FsError, Result}, file_io::read_file, inode::{Inode, Type}, inode_table, mem::BufferPool, perm::{CurrentUser, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 
-fn resolve_start_dir<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, cwd: u32, path: &str) -> FsResult<Inode> {
+pub const MAX_SYMLINK_EXPANSIONS: u32 = 40;
+
+fn resolve_start_dir<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, cwd: u32, path: &str) -> Result<Inode> {
     let start_dir =
     if path.starts_with("/"){
          ROOT_INODE
@@ -13,9 +15,9 @@ fn resolve_start_dir<D: RawDevice>(device: &mut D, pool: &BufferPooll, superbloc
     Ok(inode)
 }
 
-fn resolve_path< D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, start: Inode, user: &CurrentUser, path: &str, follow_last: bool) -> FsResult<(Inode, Vec<String>)>{
-    let mut components:Vec<String> = path.split('/').map(|el|String::from(el)).collect();
-    components = components.iter().cloned().filter(|el| !el.is_empty()).collect();
+fn resolve_path< D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, start: Inode, user: &CurrentUser, path: &str, follow_last: bool) -> Result<(Inode, Vec<String>)>{
+    let mut components:Vec<String> = path.split('/').map(String::from).collect();
+    components.retain(|el| !el.is_empty());
 
     let len = components.len();
     if len == 0 {
@@ -45,7 +47,7 @@ fn resolve_path< D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &
         let mut next = inode_table::read(id, device, superblock, pool)?;
         if next.inode_type == Type::Symlink {
             links += 1;
-            if links > 40 {
+            if links > MAX_SYMLINK_EXPANSIONS {
                 return Err(FsError::ELOOP);
             }
 
@@ -64,7 +66,7 @@ fn resolve_path< D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &
                 return Err(FsError::EINVAL);
             }
 
-            let link_components:Vec<String> = link.split('/').map(|el|String::from(el)).filter(|el| !el.is_empty()).collect();
+            let link_components:Vec<String> = link.split('/').map(String::from).filter(|el| !el.is_empty()).collect();
             if link.starts_with('/') {
                 curr_inode = inode_table::read(ROOT_INODE, device, superblock, pool)?;
             }
@@ -82,7 +84,7 @@ fn resolve_path< D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &
     Ok((curr_inode, components))
 }
 
-pub fn resolve_parent<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock,cwd: u32, user: &CurrentUser, path: &str) -> FsResult<(String, u32)>{
+pub fn resolve_parent<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock,cwd: u32, user: &CurrentUser, path: &str) -> Result<(String, u32)>{
 
     let start_dir = resolve_start_dir(device, pool, superblock , cwd, path )?;
     let (current_inode, components) = resolve_path(device, pool, superblock, start_dir, user, path, false)?;
@@ -95,12 +97,12 @@ pub fn resolve_parent<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblo
     }
 
     check_access(&current_inode, user, X)?;
-    let file = String::from(components[components.len() - 1].clone());
+    let file = components[components.len() - 1].clone();
     
     Ok((file, current_inode.id))
 }
 
-pub fn resolve_full<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock: &mut Superblock, cwd: u32, user: &CurrentUser, path: &str) -> FsResult<u32>{
+pub fn resolve_full<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, cwd: u32, user: &CurrentUser, path: &str) -> Result<u32>{
     if path.split('/').all(|c| c.is_empty()) {
         if path.starts_with('/') { 
             return Ok(ROOT_INODE) 
@@ -110,6 +112,9 @@ pub fn resolve_full<D: RawDevice>(device: &mut D, pool: &BufferPooll, superblock
     }
     let start_dir = resolve_start_dir(device, pool, superblock , cwd, path )?;
     let (current_inode, _) = resolve_path(device, pool, superblock, start_dir, user, path, true)?;
+    if path.ends_with('/') && current_inode.inode_type != Type::Dir {
+        return Err(FsError::ENOTDIR);
+    }
     Ok(current_inode.id)
 }
 
@@ -121,7 +126,7 @@ mod tests {
         perm::ROOT_USER, test_utils::setup,
     };
 
-    fn mk_symlink<D: RawDevice>(device: &mut D, pool: &BufferPooll, sb: &mut Superblock, parent: u32, name: &str, target: &[u8]) -> u32 {
+    fn mk_symlink<D: RawDevice>(device: &mut D, pool: &BufferPool, sb: &mut Superblock, parent: u32, name: &str, target: &[u8]) -> u32 {
         let id = alloc_inode(sb, pool, device).unwrap();
         let mut inode = Inode::empty(id);
         inode.inode_type = Type::Symlink;
@@ -136,7 +141,7 @@ mod tests {
         id
     }
 
-    fn resolve(d: &mut crate::raw_device::FileDevice, pool: &BufferPooll, sb: &mut Superblock, path: &str) -> FsResult<u32> {
+    fn resolve(d: &mut crate::raw_device::FileDevice, pool: &BufferPool, sb: &mut Superblock, path: &str) -> Result<u32> {
         resolve_full(d, pool, sb, ROOT_INODE, &ROOT_USER, path)
     }
 
@@ -144,7 +149,7 @@ mod tests {
     #[test]
     fn parent_single_component_absolute() {
         let (mut d, pool, mut sb, _t) = setup("rp_single_abs");
-        let r = resolve_parent(&mut d, &pool, &mut sb, ROOT_INODE, &&ROOT_USER, "/top");
+        let r = resolve_parent(&mut d, &pool, &mut sb, ROOT_INODE, &ROOT_USER, "/top");
         assert_eq!(r, Ok(("top".to_string(), ROOT_INODE)));
         assert_eq!(pool.in_use(), 0);
     }
@@ -152,7 +157,7 @@ mod tests {
     #[test]
     fn parent_nested_absolute() {
         let (mut d, pool, mut sb, t) = setup("rp_nested_abs");
-        let r = resolve_parent(&mut d, &pool, &mut sb, ROOT_INODE, &&ROOT_USER,  "/a/b/f");
+        let r = resolve_parent(&mut d, &pool, &mut sb, ROOT_INODE, &ROOT_USER,  "/a/b/f");
         assert_eq!(r, Ok(("f".to_string(), t.b)));
         assert_eq!(pool.in_use(), 0);
     }
@@ -335,7 +340,7 @@ mod tests {
         assert_eq!(pool.in_use(), 0);
     }
 
-    fn chain(d: &mut crate::raw_device::FileDevice, pool: &BufferPooll, sb: &mut Superblock, n: usize) {
+    fn chain(d: &mut crate::raw_device::FileDevice, pool: &BufferPool, sb: &mut Superblock, n: usize) {
         for i in 1..=n {
             let target = if i < n { format!("/l{}", i + 1) } else { "/top".to_string() };
             mk_symlink(d, pool, sb, ROOT_INODE, &format!("l{i}"), target.as_bytes());

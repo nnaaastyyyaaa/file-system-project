@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{ alloc::{alloc_inode, free_inode}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, FsResult}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPooll,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
+use crate::{ alloc::{alloc_inode, free_inode}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, Result}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPool,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
 
 pub const MAX_OPEN_FILES: usize = 64;
 pub const APPEND: u16 = 8;
@@ -17,7 +17,7 @@ pub struct OpenedFile {
 pub struct Fs<D: RawDevice> {
     pub device: Journal<D>,
     pub superblock: Superblock,
-    pub pool: BufferPooll,
+    pub pool: BufferPool,
     pub opened_files: Vec<Option<OpenedFile>>,
     pub opened_inodes: HashMap<u32, u32>,
     pub cwd: u32,
@@ -25,7 +25,7 @@ pub struct Fs<D: RawDevice> {
 }
 
 impl<D: RawDevice> Fs<D> {
-    pub fn format_fs(mut device: D, pool: BufferPooll, inode_count: Option<u32>) -> FsResult<Self> {
+    pub fn format_fs(mut device: D, pool: BufferPool, inode_count: Option<u32>) -> Result<Self> {
         let mut superblock = mkfs(&pool, &mut device, inode_count)?;
         let mut journal = Journal::new(device, superblock.journal_start, superblock.journal_blocks, &pool)?;
         superblock.clean_unmount = 0;
@@ -46,7 +46,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn mount(mut device: D, pool: BufferPooll) -> FsResult<Self> {
+    pub fn mount(mut device: D, pool: BufferPool) -> Result<Self> {
         let raw_superblock = {
             let mut buff = pool.take()?;
             device.read(0, &mut buff)?;
@@ -90,9 +90,9 @@ impl<D: RawDevice> Fs<D> {
         Ok(fs)
     }
 
-    pub fn unmount(mut self) -> FsResult<D> {
-        if self.device.poisoned { 
-            return Err(FsError::CORRUPT); 
+    pub fn unmount(mut self) -> Result<D> {
+        if self.device.poisoned {
+            return Err(FsError::EROFS);
         }
         if self.opened_files.iter().any(|f| f.is_some()) || !self.opened_inodes.is_empty() {
             return Err(FsError::EINVAL);
@@ -111,8 +111,8 @@ impl<D: RawDevice> Fs<D> {
         Ok(self.device.inner)
     }
 
-    fn transaction_steps<T, F>(&mut self, body: F) -> FsResult<T>
-    where F: FnOnce(&mut Self, &mut Superblock) -> FsResult<T>,
+    fn transaction_steps<T, F>(&mut self, body: F) -> Result<T>
+    where F: FnOnce(&mut Self, &mut Superblock) -> Result<T>,
     {
         let mut checkpoint = self.superblock;
         self.device.begin()?;
@@ -133,31 +133,31 @@ impl<D: RawDevice> Fs<D> {
         }
     }
 
-    fn transaction<T, F>(&mut self, body: F) -> FsResult<T>
-    where F: FnOnce(&mut Self) -> FsResult<T>,
+    fn transaction<T, F>(&mut self, body: F) -> Result<T>
+    where F: FnOnce(&mut Self) -> Result<T>,
     {
         self.transaction_steps(|fs, _| body(fs))
     }
 
-    fn safe_point(&mut self, checkpoint: &mut Superblock) -> FsResult<()> {
+    fn safe_point(&mut self, checkpoint: &mut Superblock) -> Result<()> {
         self.device.safe_point(&self.pool)?;
         *checkpoint = self.superblock;
         Ok(())
     }
 
-    fn release_inode(&mut self, id: u32) -> FsResult<()> {
+    fn release_inode(&mut self, id: u32) -> Result<()> {
         inode_table::write(&Inode::empty(id), &mut self.device, &self.superblock, &self.pool)?;
         free_inode(&mut self.superblock, id, &self.pool, &mut self.device)
     }
 
-    fn write_superblock(&mut self) -> FsResult<()> {
+    fn write_superblock(&mut self) -> Result<()> {
         let mut buff = self.pool.take()?;
         self.superblock.encode(&mut buff);
         self.device.write(0, &buff)
     }
 
 
-    fn orphan_push(&mut self, inode: &mut Inode) -> FsResult<()> {
+    fn orphan_push(&mut self, inode: &mut Inode) -> Result<()> {
         inode.orphan_next = self.superblock.orphan_head;
         self.superblock.orphan_head = inode.id;
         inode_table::write(inode, &mut self.device, &self.superblock, &self.pool)?;
@@ -165,7 +165,7 @@ impl<D: RawDevice> Fs<D> {
     }
 
 
-    fn orphan_remove(&mut self, id: u32) -> FsResult<bool> {
+    fn orphan_remove(&mut self, id: u32) -> Result<bool> {
         let node = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
 
         if self.superblock.orphan_head == id {
@@ -191,7 +191,7 @@ impl<D: RawDevice> Fs<D> {
     }
 
 
-    fn recover_orphans(&mut self) -> FsResult<()> {
+    fn recover_orphans(&mut self) -> Result<()> {
         let mut guard = self.superblock.total_inodes;
         while self.superblock.orphan_head != 0 {
             if guard == 0 {
@@ -215,7 +215,7 @@ impl<D: RawDevice> Fs<D> {
     }
 
 
-    fn retire_in_tx(&mut self, inode: &mut Inode, reclaim: bool) -> FsResult<bool> {
+    fn retire_in_tx(&mut self, inode: &mut Inode, reclaim: bool) -> Result<bool> {
         if reclaim && self.can_reclaim_in_tx(inode) {
             self.reclaim_in_tx(inode)?;
             return Ok(true);
@@ -226,7 +226,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(false)
     }
 
-    fn shrink_to(&mut self, id: u32, target: u64) -> FsResult<()> {
+    fn shrink_to(&mut self, id: u32, target: u64) -> Result<()> {
         self.transaction_steps(|fs, cp| {
             loop {
                 let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
@@ -260,8 +260,8 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    fn maybe_free(&mut self, id: u32) -> FsResult<()> {
-        let mut inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
+    fn maybe_free(&mut self, id: u32) -> Result<()> {
+        let inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
         if inode.nlink != 0 || self.opened_inodes.contains_key(&id) {
             return Ok(());
         }
@@ -272,7 +272,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    fn check_path(path: &str) -> FsResult<()> {
+    fn check_path(path: &str) -> Result<()> {
         let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if last.is_empty() || last == "." || last == ".." {
             return Err(FsError::EINVAL);
@@ -284,7 +284,7 @@ impl<D: RawDevice> Fs<D> {
         self.current_user = user;
     }
 
-    pub fn create_file(&mut self, path: &str, mode: u16) -> FsResult<u32> {
+    pub fn create_file(&mut self, path: &str, mode: u16) -> Result<u32> {
         if mode & !0o777 != 0 {
             return Err(FsError::EINVAL);
         }
@@ -315,14 +315,18 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn stat_file(&mut self, path: &str) -> FsResult<Inode> {
+    pub fn stat_file(&mut self, path: &str) -> Result<Inode> {
+        if path.ends_with('/') {
+            let id = resolve_full(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
+            return inode_table::read(id, &mut self.device, &self.superblock, &self.pool);
+        }
         let (name, parent_id) = resolve_parent(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
         let mut parent = inode_table::read(parent_id, &mut self.device, &self.superblock, &self.pool)?;
         let id = lookup(&mut self.device, &mut self.superblock, &mut parent, &self.pool, &name)?;
         inode_table::read(id, &mut self.device, &self.superblock, &self.pool)
     }
 
-    pub fn ls(&mut self, path: &str) -> FsResult<Vec<(u32, String)>> {
+    pub fn ls(&mut self, path: &str) -> Result<Vec<(u32, String)>> {
         let id = if path.is_empty() {
             self.cwd
         } else {
@@ -338,9 +342,9 @@ impl<D: RawDevice> Fs<D> {
         directory::list(&mut self.device, &mut self.superblock, &mut dir, &self.pool)
     }
 
-    pub fn link(&mut self, path1: &str, path2: &str) -> FsResult<()> {
+    pub fn link(&mut self, path1: &str, path2: &str) -> Result<()> {
         if path2.ends_with('/') {
-            return Err(FsError::EPERM);
+            return Err(FsError::EINVAL);
         }
 
         self.transaction(|fs| {
@@ -357,7 +361,7 @@ impl<D: RawDevice> Fs<D> {
             }
 
             inode.nlink = inode.nlink.checked_add(1).ok_or(FsError::CORRUPT)?;
-            inode.mtime = now_ms();
+            inode.ctime = now_ms();
             inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
             add_entry(&mut fs.device, &mut fs.superblock, &mut parent2, &fs.pool, inode.id, &name2)?;
             Ok(())
@@ -370,12 +374,12 @@ impl<D: RawDevice> Fs<D> {
             && inode.size <= TRUNC_CHUNK_BLOCKS * BLOCK_SIZE as u64
     }
 
-    fn reclaim_in_tx(&mut self, inode: &mut Inode) -> FsResult<()> {
+    fn reclaim_in_tx(&mut self, inode: &mut Inode) -> Result<()> {
         truncate_file(&mut self.device, &self.pool, &mut self.superblock, inode, 0)?;
         self.release_inode(inode.id)
     }
 
-    fn unlink_tx(&mut self, path: &str, reclaim: bool) -> FsResult<(u32, bool)> {
+    fn unlink_tx(&mut self, path: &str, reclaim: bool) -> Result<(u32, bool)> {
         self.transaction(|fs| {
             let (name, parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut parent = inode_table::read(parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
@@ -398,7 +402,11 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn unlink(&mut self, path: &str) -> FsResult<()> {
+    pub fn unlink(&mut self, path: &str) -> Result<()> {
+        if path.ends_with('/') {
+            let inode = self.stat_file(path)?;
+            return Err(if inode.inode_type == Type::Dir { FsError::EISDIR } else { FsError::ENOTDIR });
+        }
         let (id, freed) = match self.unlink_tx(path, true) {
             Err(FsError::TXFULL) => self.unlink_tx(path, false)?,
             other => other?,
@@ -409,7 +417,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(())
     }
 
-    fn file_for_io(&mut self, path: &str, need: u16) -> FsResult<Inode> {
+    fn file_for_io(&mut self, path: &str, need: u16) -> Result<Inode> {
         let inode_id = resolve_full(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
         let inode = inode_table::read(inode_id, &mut self.device, &self.superblock, &self.pool)?;
 
@@ -420,7 +428,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(inode)
     }
 
-    fn write_at(&mut self, inode_id: u32, offset: u64, buff: &[u8]) -> FsResult<u64> {
+    fn write_at(&mut self, inode_id: u32, offset: u64, buff: &[u8]) -> Result<u64> {
         offset.checked_add(buff.len() as u64).ok_or(FsError::EFBIG)?;
 
         let bs = BLOCK_SIZE as u64;
@@ -451,12 +459,12 @@ impl<D: RawDevice> Fs<D> {
         Ok(done as u64)
     }
 
-    pub fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> FsResult<u64> {
+    pub fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u64> {
         let inode = self.file_for_io(path, W)?;
         self.write_at(inode.id, offset, data)
     }
 
-    pub fn read(&mut self, path: &str, offset: u64, length: usize) -> FsResult<Vec<u8>> {
+    pub fn read(&mut self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
         let mut inode = self.file_for_io(path, R)?;
         offset.checked_add(length as u64).ok_or(FsError::EFBIG)?;
 
@@ -472,11 +480,11 @@ impl<D: RawDevice> Fs<D> {
         Ok(out)
     }
 
-    pub fn rename(&mut self, old_path: &str, new_path: &str) -> FsResult<()> {
+    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<()> {
         self.move_file(old_path, new_path)
     }
 
-    pub fn open_fd(&mut self, path: &str, flags: u16) -> FsResult<usize> {
+    pub fn open_fd(&mut self, path: &str, flags: u16) -> Result<usize> {
         if flags & (R | W) == 0 || flags & !(R | W | APPEND) != 0 || (flags & APPEND != 0 && flags & W == 0) {
             return Err(FsError::EINVAL);
         }
@@ -499,7 +507,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(fd)
     }
 
-    pub fn close_fd(&mut self, fd: usize) -> FsResult<()> {
+    pub fn close_fd(&mut self, fd: usize) -> Result<()> {
         let id = self.opened_files
             .get_mut(fd)
             .and_then(|slot| slot.take())
@@ -515,7 +523,7 @@ impl<D: RawDevice> Fs<D> {
         self.maybe_free(id)
     }
 
-    pub fn seek_fd(&mut self, fd: usize, offset: u64) -> FsResult<()> {
+    pub fn seek_fd(&mut self, fd: usize, offset: u64) -> Result<()> {
         let file = self.opened_files
             .get_mut(fd)
             .and_then(|slot| slot.as_mut())
@@ -524,7 +532,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(())
     }
 
-    pub fn write_fd(&mut self, fd: usize, buff: &[u8]) -> FsResult<u64> {
+    pub fn write_fd(&mut self, fd: usize, buff: &[u8]) -> Result<u64> {
         let file = self.opened_files.get(fd).copied().flatten().ok_or(FsError::EINVAL)?;
 
         if file.flags & W == 0 {
@@ -544,7 +552,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(done)
     }
 
-    pub fn read_fd(&mut self, fd: usize, buff: &mut [u8]) -> FsResult<u64> {
+    pub fn read_fd(&mut self, fd: usize, buff: &mut [u8]) -> Result<u64> {
         let file = self.opened_files.get(fd).copied().flatten().ok_or(FsError::EINVAL)?;
 
         if file.flags & R == 0 {
@@ -561,7 +569,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(read)
     }
 
-    pub fn truncate(&mut self, path: &str, size: u64) -> FsResult<()> {
+    pub fn truncate(&mut self, path: &str, size: u64) -> Result<()> {
         let id = resolve_full(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
         let inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
         if inode.inode_type != Type::File {
@@ -571,7 +579,7 @@ impl<D: RawDevice> Fs<D> {
         self.shrink_to(id, size)
     }
 
-    pub fn symlink(&mut self, link: &str, path: &str) -> FsResult<u32> {
+    pub fn symlink(&mut self, link: &str, path: &str) -> Result<u32> {
         if path.ends_with('/') {
             return Err(FsError::EINVAL);
         }
@@ -611,7 +619,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn mkdir(&mut self, path: &str, mode: u16) -> FsResult<u32> {
+    pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<u32> {
         if mode & !0o777 != 0 {
             return Err(FsError::EINVAL);
         }
@@ -654,7 +662,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    fn rmdir_tx(&mut self, path: &str, reclaim: bool) -> FsResult<(u32, bool)> {
+    fn rmdir_tx(&mut self, path: &str, reclaim: bool) -> Result<(u32, bool)> {
         self.transaction(|fs| {
             let (name, parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut parent = inode_table::read(parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
@@ -687,7 +695,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn rmdir(&mut self, path: &str) -> FsResult<()> {
+    pub fn rmdir(&mut self, path: &str) -> Result<()> {
         Self::check_path(path)?;
 
         let (id, freed) = match self.rmdir_tx(path, true) {
@@ -700,7 +708,7 @@ impl<D: RawDevice> Fs<D> {
         Ok(())
     }
 
-    pub fn cd(&mut self, path: &str) -> FsResult<()> {
+    pub fn cd(&mut self, path: &str) -> Result<()> {
         let id = resolve_full(&mut self.device, &self.pool, &mut self.superblock, self.cwd, &self.current_user, path)?;
         let inode = inode_table::read(id, &mut self.device, &self.superblock, &self.pool)?;
 
@@ -712,10 +720,10 @@ impl<D: RawDevice> Fs<D> {
         Ok(())
     }
 
-    pub fn move_file(&mut self, old_path: &str, new_path: &str) -> FsResult<()> {
+    pub fn move_file(&mut self, old_path: &str, new_path: &str) -> Result<()> {
         self.move_tx(old_path, new_path, false, false).map(|_| ())
     }
-    pub fn rename_replace(&mut self, old_path: &str, new_path: &str) -> FsResult<()> {
+    pub fn rename_replace(&mut self, old_path: &str, new_path: &str) -> Result<()> {
         let victim = match self.move_tx(old_path, new_path, true, true) {
             Err(FsError::TXFULL) => self.move_tx(old_path, new_path, true, false)?,
             other => other?,
@@ -726,9 +734,15 @@ impl<D: RawDevice> Fs<D> {
         Ok(())
     }
 
-    fn move_tx(&mut self, old_path: &str, new_path: &str, replace: bool, reclaim: bool) -> FsResult<Option<(u32, bool)>> {
+    fn move_tx(&mut self, old_path: &str, new_path: &str, replace: bool, reclaim: bool) -> Result<Option<(u32, bool)>> {
         Self::check_path(old_path)?;
         Self::check_path(new_path)?;
+        if old_path.ends_with('/') || new_path.ends_with('/') {
+            let moved = self.stat_file(old_path.trim_end_matches('/'))?;
+            if moved.inode_type != Type::Dir {
+                return Err(FsError::ENOTDIR);
+            }
+        }
 
         self.transaction(|fs| {
             let (old_name, old_parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, old_path)?;
@@ -752,7 +766,8 @@ impl<D: RawDevice> Fs<D> {
 
             if is_dir {
                 let mut cur = new_parent_id;
-                let mut steps = 0;
+                let max_steps = fs.superblock.total_inodes;
+                let mut steps = 0u32;
                 loop {
                     if cur == old_id {
                         return Err(FsError::EINVAL);
@@ -761,7 +776,7 @@ impl<D: RawDevice> Fs<D> {
                         break;
                     }
                     steps += 1;
-                    if steps > 1000 {
+                    if steps > max_steps {
                         return Err(FsError::CORRUPT);
                     }
                     let mut dir = inode_table::read(cur, &mut fs.device, &fs.superblock, &fs.pool)?;
@@ -872,13 +887,13 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn sync(&mut self) -> FsResult<()> {
+    pub fn sync(&mut self) -> Result<()> {
         self.device.checkpoint()
     }
 
-    pub fn repair(&mut self) -> FsResult<crate::repair::RepairReport> {
+    pub fn repair(&mut self) -> Result<crate::repair::RepairReport> {
         if self.device.poisoned {
-            return Err(FsError::CORRUPT);
+            return Err(FsError::EROFS);
         }
         if self.device.active {
             return Err(FsError::TXACTIVE);
@@ -886,7 +901,7 @@ impl<D: RawDevice> Fs<D> {
         crate::repair::repair(&mut self.device, &mut self.superblock, &self.pool)
     }
 
-    fn require_owner(&self, inode: &Inode) -> FsResult<()> {
+    fn require_owner(&self, inode: &Inode) -> Result<()> {
         if self.current_user.uid == ROOT_USER.uid || self.current_user.uid == inode.uid {
             Ok(())
         } else {
@@ -894,7 +909,7 @@ impl<D: RawDevice> Fs<D> {
         }
     }
 
-    pub fn chmod(&mut self, path: &str, mode: u16) -> FsResult<()> {
+    pub fn chmod(&mut self, path: &str, mode: u16) -> Result<()> {
         if mode & !0o777 != 0 {
             return Err(FsError::EINVAL);
         }
@@ -908,7 +923,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> FsResult<()> {
+    pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<()> {
         if self.current_user.uid != ROOT_USER.uid {
             return Err(FsError::EPERM);
         }
@@ -922,7 +937,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn utimes(&mut self, path: &str, mtime: u64) -> FsResult<()> {
+    pub fn utimes(&mut self, path: &str, mtime: u64) -> Result<()> {
         self.transaction(|fs| {
             let id = resolve_full(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)?;
             let mut inode = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
@@ -933,7 +948,7 @@ impl<D: RawDevice> Fs<D> {
         })
     }
 
-    pub fn readlink(&mut self, path: &str) -> FsResult<String> {
+    pub fn readlink(&mut self, path: &str) -> Result<String> {
         let mut inode = self.stat_file(path)?;
         if inode.inode_type != Type::Symlink {
             return Err(FsError::EINVAL);

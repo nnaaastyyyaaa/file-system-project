@@ -1,22 +1,50 @@
-use std::{env::temp_dir, path::PathBuf, process::id};
+use std::{env::temp_dir, ffi::c_int, path::PathBuf, process::id, sync::OnceLock};
 
-use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, FsResult}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, journal::{fnv_init, fnv_update}, mem::BufferPooll, mkfs::mkfs, perm::R, raw_device::{BLOCK, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, Result}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, journal::{fnv_init, fnv_update}, mem::BufferPool, mkfs::mkfs, perm::R, raw_device::{Block, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 pub const MIB: u64 = 1024 * 1024;
 
-pub fn new_pool() -> BufferPooll {
-    BufferPooll::new()
+pub fn new_pool() -> BufferPool {
+    BufferPool::new()
 }
-
 pub struct FaultyDevice<D: RawDevice> {
     pub inner: D,
     pub ops_left: Option<usize>,
-    pub crashed: bool, 
-    pub writes_done: usize, 
+    pub crashed: bool,
+    pub writes_done: usize,
+    pub lose_unsynced: bool,
+    unsynced: Vec<(u32, Box<Block>)>,
+    last_written: Option<u32>,
 }
 
 impl<D: RawDevice> FaultyDevice<D> {
     pub fn new(inner: D) -> Self {
-        Self { inner, ops_left: None, crashed: false, writes_done: 0 }
+        Self { inner, ops_left: None, crashed: false, writes_done: 0, lose_unsynced: false, unsynced: Vec::new(), last_written: None }
+    }
+
+    pub fn losing_unsynced(inner: D) -> Self {
+        Self { lose_unsynced: true, ..Self::new(inner) }
+    }
+
+    fn remember_synced_contents(&mut self, n: u32) -> Result<()> {
+        if !self.lose_unsynced {
+            return Ok(());
+        }
+        if !self.unsynced.iter().any(|(b, _)| *b == n) {
+            let mut old = Box::new([0u8; BLOCK_SIZE]);
+            self.inner.read(n, &mut old)?;
+            self.unsynced.push((n, old));
+        }
+        self.last_written = Some(n);
+        Ok(())
+    }
+
+    fn lose_unsynced_writes(&mut self) {
+        let keep = self.last_written.take();
+        for (n, old) in self.unsynced.drain(..).rev() {
+            if Some(n) != keep {
+                let _ = self.inner.write(n, &old);
+            }
+        }
     }
 
     pub fn power_on(&mut self) {
@@ -24,13 +52,16 @@ impl<D: RawDevice> FaultyDevice<D> {
         self.crashed = false;
     }
 
-    fn count_write(&mut self) -> FsResult<()> {
+    fn count_write(&mut self) -> Result<()> {
         if self.crashed {
             return Err(FsError::FAULTYCRASH);
         }
         if let Some(n) = self.ops_left.as_mut() {
             if *n == 0 {
                 self.crashed = true;
+                if self.lose_unsynced {
+                    self.lose_unsynced_writes();
+                }
                 return Err(FsError::FAULTYCRASH);
             }
             *n -= 1;
@@ -41,26 +72,105 @@ impl<D: RawDevice> FaultyDevice<D> {
 }
 
 impl<D: RawDevice> RawDevice for FaultyDevice<D> {
-    fn read(&mut self, n: u32, b: &mut BLOCK) -> FsResult<()> { self.inner.read(n, b) }
-    fn write(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.count_write()?; self.inner.write(n, b) }
-    fn write_data(&mut self, n: u32, b: &BLOCK) -> FsResult<()> { self.count_write()?; self.inner.write_data(n, b) }
-    fn sync(&mut self) -> FsResult<()> {
-        if self.crashed { return Err(FsError::FAULTYCRASH); }
-        self.inner.sync()
+    fn read(&mut self, n: u32, b: &mut Block) -> Result<()> { self.inner.read(n, b) }
+    fn write(&mut self, n: u32, b: &Block) -> Result<()> {
+        self.count_write()?;
+        self.remember_synced_contents(n)?;
+        self.inner.write(n, b)
+    }
+    fn write_data(&mut self, n: u32, b: &Block) -> Result<()> {
+        self.count_write()?;
+        self.remember_synced_contents(n)?;
+        self.inner.write_data(n, b)
+    }
+    fn sync(&mut self) -> Result<()> {
+        if self.lose_unsynced {
+            self.count_write()?;
+        } else if self.crashed {
+            return Err(FsError::FAULTYCRASH);
+        }
+        self.inner.sync()?;
+        self.unsynced.clear();
+        self.last_written = None;
+        Ok(())
     }
     fn total_blocks(&self) -> u32 { self.inner.total_blocks() }
 }
 
-pub fn temp_image(name: &str) -> PathBuf{
-    let mut buf = temp_dir();
-    buf.push(format!("fs_{}_{}.img", name, id()));
-    buf
+static IMAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> c_int;
 }
 
-pub fn full_image(name: &str, size: u64) -> (FileDevice, BufferPooll, Superblock){
+extern "C" fn remove_image_dir() {
+    if let Some(dir) = IMAGE_DIR.get() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn remove_stale_image_dirs() {
+    let Ok(entries) = std::fs::read_dir(temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("fs_images_")) else { continue };
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        if pid != id() && !process_alive(pid) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+fn image_dir() -> &'static PathBuf {
+    IMAGE_DIR.get_or_init(|| {
+        remove_stale_image_dirs();
+        let dir = temp_dir().join(format!("fs_images_{}", id()));
+        std::fs::create_dir_all(&dir).expect("cannot create the directory for test images");
+        unsafe {
+            atexit(remove_image_dir);
+        }
+        dir
+    })
+}
+
+pub fn temp_image(name: &str) -> PathBuf{
+    image_dir().join(format!("{name}.img"))
+}
+
+pub struct TempImage(pub PathBuf);
+
+impl TempImage {
+    pub fn new(name: &str) -> Self {
+        Self(temp_image(name))
+    }
+
+    pub fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn formatted_fs(name: &str, size: u64) -> (TempImage, Fs<FileDevice>) {
+    let image = TempImage::new(name);
+    let device = FileDevice::create(image.path(), size).unwrap();
+    let fs = Fs::format_fs(device, BufferPool::new(), None).unwrap();
+    (image, fs)
+}
+
+pub fn full_image(name: &str, size: u64) -> (FileDevice, BufferPool, Superblock){
     let image = temp_image(name);
     let mut file_device = FileDevice::create(image.to_str().unwrap(), size).unwrap();
-    let pool = BufferPooll::new();
+    let pool = BufferPool::new();
     let superblock = mkfs(&pool, &mut file_device, None).unwrap();
 
     (file_device, pool, superblock)
@@ -69,8 +179,8 @@ pub fn full_image(name: &str, size: u64) -> (FileDevice, BufferPooll, Superblock
 pub fn inode(id: u32) -> Inode
 {
     let mut direct = [0u32; DIRECT_POINTERS];
-    for n in 0..12{
-        direct[n] = 100 + n as u32;
+    for (n, slot) in direct.iter_mut().enumerate() {
+        *slot = 100 + n as u32;
     }
     Inode { 
         id, 
@@ -98,7 +208,7 @@ pub fn inode(id: u32) -> Inode
        pub top: u32,
     }
 
-    pub fn mk_node<D: RawDevice>(device: &mut D, pool: &BufferPooll, sb: &mut Superblock, parent: u32, name: &str, kind: Type,) -> u32 {
+    pub fn mk_node<D: RawDevice>(device: &mut D, pool: &BufferPool, sb: &mut Superblock, parent: u32, name: &str, kind: Type,) -> u32 {
         let id = alloc_inode(sb, pool, device).unwrap();
         let mut inode = Inode::empty(id);
         inode.inode_type = kind;
@@ -116,7 +226,7 @@ pub fn inode(id: u32) -> Inode
         id
     }
 
-    pub fn setup(name: &str) -> (FileDevice, BufferPooll, Superblock, Tree) {
+    pub fn setup(name: &str) -> (FileDevice, BufferPool, Superblock, Tree) {
         let (mut device, pool, mut sb) = full_image(name, 4 * MIB);
         let top = mk_node(&mut device, &pool, &mut sb, ROOT_INODE, "top", Type::File);
         let a = mk_node(&mut device, &pool, &mut sb, ROOT_INODE, "a", Type::Dir);
@@ -127,20 +237,20 @@ pub fn inode(id: u32) -> Inode
         (device, pool, sb, Tree { a, b, f, g, top })
     }
 
-    pub fn mk_node_tree<D: RawDevice>(device: &mut D, pool: &BufferPooll, sb: &mut Superblock) -> Tree {
-        let top = mk_node(device, &pool, sb, ROOT_INODE, "top", Type::File);
-        let a = mk_node(device, &pool, sb, ROOT_INODE, "a", Type::Dir);
-        let g = mk_node(device, &pool, sb, a, "g", Type::File);
-        let b = mk_node(device, &pool, sb, a, "b", Type::Dir);
-        let f = mk_node(device, &pool, sb, b, "f", Type::File);
+    pub fn mk_node_tree<D: RawDevice>(device: &mut D, pool: &BufferPool, sb: &mut Superblock) -> Tree {
+        let top = mk_node(device, pool, sb, ROOT_INODE, "top", Type::File);
+        let a = mk_node(device, pool, sb, ROOT_INODE, "a", Type::Dir);
+        let g = mk_node(device, pool, sb, a, "g", Type::File);
+        let b = mk_node(device, pool, sb, a, "b", Type::Dir);
+        let f = mk_node(device, pool, sb, b, "f", Type::File);
         Tree { a, b, f, g, top }
     }
 
-    pub fn filled(v: u8) -> BLOCK {
+    pub fn filled(v: u8) -> Block {
         [v; BLOCK_SIZE]
     }
 
-    pub fn read_raw<D: RawDevice>(d: &mut D, n: u32) -> BLOCK {
+    pub fn read_raw<D: RawDevice>(d: &mut D, n: u32) -> Block {
         let mut b = [0u8; BLOCK_SIZE];
         d.read(n, &mut b).unwrap();
         b
@@ -195,9 +305,31 @@ pub fn inode(id: u32) -> Inode
         name: &str,
         image_size: u64,
         prepare: &dyn Fn(&mut CleanFs),
-        op: &dyn Fn(&mut CrashFs) -> FsResult<()>,
+        op: &dyn Fn(&mut CrashFs) -> Result<()>,
         expect: Expect,
         replay_crashes: usize,
+    ) -> usize {
+        crash_sweep_with(name, image_size, prepare, op, expect, replay_crashes, false)
+    }
+
+    pub fn power_loss_sweep(
+        name: &str,
+        image_size: u64,
+        prepare: &dyn Fn(&mut CleanFs),
+        op: &dyn Fn(&mut CrashFs) -> Result<()>,
+        expect: Expect,
+    ) -> usize {
+        crash_sweep_with(name, image_size, prepare, op, expect, 0, true)
+    }
+
+    fn crash_sweep_with(
+        name: &str,
+        image_size: u64,
+        prepare: &dyn Fn(&mut CleanFs),
+        op: &dyn Fn(&mut CrashFs) -> Result<()>,
+        expect: Expect,
+        replay_crashes: usize,
+        lose_unsynced: bool,
     ) -> usize {
         let make = || -> FileDevice {
             let dev = FileDevice::create(temp_image(name).to_str().unwrap(), image_size).unwrap();
@@ -206,7 +338,8 @@ pub fn inode(id: u32) -> Inode
             fs.unmount().unwrap()
         };
 
-        let mut fs = Fs::mount(FaultyDevice::new(make()), new_pool()).unwrap();
+        let device = if lose_unsynced { FaultyDevice::losing_unsynced(make()) } else { FaultyDevice::new(make()) };
+        let mut fs = Fs::mount(device, new_pool()).unwrap();
         let before = snapshot(&mut fs);
         fs.device.inner.writes_done = 0;
         op(&mut fs).expect("операція без збоїв має пройти");
@@ -224,7 +357,8 @@ pub fn inode(id: u32) -> Inode
         };
 
         for n in 0..=total {
-            let mut fs = Fs::mount(FaultyDevice::new(make()), new_pool()).unwrap();
+            let device = if lose_unsynced { FaultyDevice::losing_unsynced(make()) } else { FaultyDevice::new(make()) };
+            let mut fs = Fs::mount(device, new_pool()).unwrap();
             fs.device.inner.writes_done = 0;
             fs.device.inner.ops_left = Some(n);
             let res = op(&mut fs);

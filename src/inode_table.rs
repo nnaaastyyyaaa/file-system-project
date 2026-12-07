@@ -1,13 +1,13 @@
-use crate::{error::{FsError, FsResult}, inode::{Inode, Type, inode_location}, layout::INODE_SIZE, mem::BufferPooll, raw_device::RawDevice, superblock::Superblock};
+use crate::{error::{FsError, Result}, inode::{Inode, Type, inode_location}, layout::INODE_SIZE, mem::BufferPool, raw_device::RawDevice, superblock::Superblock};
 
-fn check_id(id:u32, total_inodes: u32 ) -> FsResult<()>{
+fn check_id(id:u32, total_inodes: u32 ) -> Result<()>{
     if id < 1 || id > total_inodes { 
         return Err(FsError::EINVAL) 
     }
     Ok(())
 }
 
-pub fn read<D: RawDevice>(id:u32, device: &mut D, superblock: &Superblock, pool: &BufferPooll) -> FsResult<Inode>{
+pub fn read<D: RawDevice>(id:u32, device: &mut D, superblock: &Superblock, pool: &BufferPool) -> Result<Inode>{
     check_id(id, superblock.total_inodes)?;
 
     let (block, shift ) = inode_location(id, superblock.inode_table_start);
@@ -24,7 +24,7 @@ pub fn read<D: RawDevice>(id:u32, device: &mut D, superblock: &Superblock, pool:
     Ok(inode)
 }
 
-pub fn write<D: RawDevice>(inode: &Inode, device: &mut D, superblock: &Superblock, pool: &BufferPooll) -> FsResult<()>{
+pub fn write<D: RawDevice>(inode: &Inode, device: &mut D, superblock: &Superblock, pool: &BufferPool) -> Result<()>{
     check_id(inode.id, superblock.total_inodes)?;
 
     let (block, shift ) = inode_location(inode.id, superblock.inode_table_start);

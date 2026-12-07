@@ -9,6 +9,7 @@ pub mod mem;
 pub mod dirent;
 pub mod alloc;
 pub mod inode_table;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 pub mod mkfs;
 pub mod indirection;

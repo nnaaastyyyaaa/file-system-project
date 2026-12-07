@@ -1,4 +1,4 @@
-use crate::{ error::FsError, perm::W, raw_device::BLOCK_SIZE, test_utils::{CleanFs, CrashFs, Expect, MIB, crash_sweep},};
+use crate::{ error::FsError, fs::Fs, perm::W, raw_device::{BLOCK_SIZE, FileDevice}, test_utils::{CleanFs, CrashFs, Expect, FaultyDevice, MIB, TempImage, assert_clean, crash_sweep, new_pool, power_loss_sweep},};
 
 const SIZE: u64 = 8 * MIB;
 const REPLAY: usize = 4;
@@ -200,4 +200,75 @@ fn sweep_unlink_while_open_then_close() {
             fs.close_fd(fd)
         },
         Expect::Atomic, REPLAY);
+}
+
+#[test]
+fn power_loss_mkdir_and_create() {
+    power_loss_sweep("pl_mkdir", SIZE, &|_fs: &mut CleanFs| {},
+        &|fs: &mut CrashFs| fs.mkdir("/d", 0o755).map(|_| ()), Expect::Atomic);
+    power_loss_sweep("pl_create", SIZE, &|fs: &mut CleanFs| { fs.mkdir("/a", 0o755).unwrap(); },
+        &|fs: &mut CrashFs| fs.create_file("/a/f", 0o644).map(|_| ()), Expect::Atomic);
+}
+
+#[test]
+fn power_loss_link_symlink_unlink() {
+    let prep = |fs: &mut CleanFs| { fs.create_file("/f", 0o644).unwrap(); };
+    power_loss_sweep("pl_link", SIZE, &prep, &|fs: &mut CrashFs| fs.link("/f", "/g"), Expect::Atomic);
+    power_loss_sweep("pl_symlink", SIZE, &prep, &|fs: &mut CrashFs| fs.symlink("/f", "/s").map(|_| ()), Expect::Atomic);
+    power_loss_sweep("pl_unlink", SIZE, &prep, &|fs: &mut CrashFs| fs.unlink("/f"), Expect::Atomic);
+}
+
+#[test]
+fn power_loss_move_and_rename_replace() {
+    power_loss_sweep("pl_move", SIZE,
+        &|fs: &mut CleanFs| {
+            fs.mkdir("/a", 0o755).unwrap();
+            fs.mkdir("/b", 0o755).unwrap();
+            fs.mkdir("/a/x", 0o755).unwrap();
+        },
+        &|fs: &mut CrashFs| fs.move_file("/a/x", "/b/x"), Expect::Atomic);
+    power_loss_sweep("pl_rename_replace", SIZE,
+        &|fs: &mut CleanFs| {
+            fs.mkdir("/p", 0o755).unwrap();
+            fs.mkdir("/q", 0o755).unwrap();
+            fs.mkdir("/p/d", 0o755).unwrap();
+            fs.mkdir("/q/e", 0o755).unwrap();
+        },
+        &|fs: &mut CrashFs| fs.rename_replace("/p/d", "/q/e"), Expect::Atomic);
+}
+
+#[test]
+fn power_loss_inside_a_checkpoint_never_loses_committed_work() {
+    const DIRS: usize = 64;
+    for n in 0.. {
+        let image = TempImage::new(&format!("pl_checkpoint_{n}"));
+        {
+            let dev = FileDevice::create(image.path(), SIZE).unwrap();
+            let mut fs = Fs::format_fs(dev, new_pool(), None).unwrap();
+            for i in 0..DIRS {
+                fs.mkdir(&format!("/d{i}"), 0o755).unwrap();
+            }
+            fs.unmount().unwrap();
+        }
+
+        let dev = FaultyDevice::losing_unsynced(FileDevice::open(image.path()).unwrap());
+        let mut fs = Fs::mount(dev, new_pool()).unwrap();
+        for i in (0..DIRS).step_by(9) {
+            fs.chmod(&format!("/d{i}"), 0o700).unwrap();
+        }
+        fs.device.inner.ops_left = Some(n);
+        let res = fs.sync();
+        let crashed = fs.device.inner.crashed;
+        drop(fs);
+
+        let mut fs = Fs::mount(FileDevice::open(image.path()).unwrap(), new_pool()).unwrap();
+        for i in (0..DIRS).step_by(9) {
+            assert_eq!(fs.stat_file(&format!("/d{i}")).unwrap().mode, 0o700, "n={n}: committed chmod of /d{i} was lost");
+        }
+        assert_clean(&mut fs);
+        if !crashed {
+            assert_eq!(res, Ok(()));
+            break;
+        }
+    }
 }

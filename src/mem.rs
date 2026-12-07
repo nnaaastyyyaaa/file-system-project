@@ -1,44 +1,44 @@
 use std::{cell::{Cell, RefCell}, ops::{Deref, DerefMut}};
 
-use crate::{error::{FsError, FsResult}, raw_device::{BLOCK, BLOCK_SIZE}};
+use crate::{error::{FsError, Result}, raw_device::{Block, BLOCK_SIZE}};
 
-pub const POOLL_BUFFERS: usize = 8;
+pub const POOL_BUFFERS: usize = 8;
 pub const TX_BUFFERS: usize = 16;
 pub const SUPERBLOCK_BUDGET: usize = BLOCK_SIZE;
-pub const MEMORY_BUDGET: usize = SUPERBLOCK_BUDGET + (POOLL_BUFFERS + TX_BUFFERS) * BLOCK_SIZE;
+pub const MEMORY_BUDGET: usize = SUPERBLOCK_BUDGET + (POOL_BUFFERS + TX_BUFFERS) * BLOCK_SIZE;
 
 #[derive(Debug, PartialEq, Clone)]
-pub struct BufferPooll {
-    pub free: RefCell<Vec<Box<BLOCK>>>,
+pub struct BufferPool {
+    free: RefCell<Vec<Box<Block>>>,
     tx_reserved: Cell<usize>, 
     peak: Cell<usize>,  
 }
 
 #[derive(Debug, PartialEq)]
-pub struct PoolledBuff<'a>{
-    pool: &'a BufferPooll,
-    buff: Option<Box<BLOCK>>
+pub struct PooledBuff<'a>{
+    pool: &'a BufferPool,
+    buff: Option<Box<Block>>
 }
 
-impl BufferPooll {
+impl BufferPool {
     pub fn new() -> Self {
-        let mut vector = Vec::with_capacity(POOLL_BUFFERS);
-        for _ in 0..POOLL_BUFFERS {
+        let mut vector = Vec::with_capacity(POOL_BUFFERS);
+        for _ in 0..POOL_BUFFERS {
             vector.push(Box::new([0u8; BLOCK_SIZE]));
         }
         Self { free: RefCell::new(vector), tx_reserved: Cell::new(0), peak: Cell::new(0) }
     }
 
-    pub fn take(&self) -> FsResult<PoolledBuff<'_>> {
+    pub fn take(&self) -> Result<PooledBuff<'_>> {
         let block = self.free.borrow_mut().pop().ok_or(FsError::ENOMEM)?;
         let used = self.in_use();
         if used > self.peak.get() {
             self.peak.set(used);
         }
-        Ok(PoolledBuff { pool: self, buff: Some(block) })
+        Ok(PooledBuff { pool: self, buff: Some(block) })
     }
 
-    pub fn take_tx_images(&self) -> FsResult<Vec<Box<BLOCK>>> {
+    pub fn take_tx_images(&self) -> Result<Vec<Box<Block>>> {
         if self.tx_reserved.get() != 0 {
             return Err(FsError::ENOMEM);
         }
@@ -52,7 +52,7 @@ impl BufferPooll {
     }
 
     pub fn in_use(&self) -> usize {
-        POOLL_BUFFERS - self.available()
+        POOL_BUFFERS - self.available()
     }
 
     pub fn peak_in_use(&self) -> usize {
@@ -64,7 +64,7 @@ impl BufferPooll {
     }
 
     pub fn allocated_bytes(&self) -> usize {
-        SUPERBLOCK_BUDGET + (POOLL_BUFFERS + self.tx_reserved.get()) * BLOCK_SIZE
+        SUPERBLOCK_BUDGET + (POOL_BUFFERS + self.tx_reserved.get()) * BLOCK_SIZE
     }
 
     pub fn peak_bytes(&self) -> usize {
@@ -72,27 +72,27 @@ impl BufferPooll {
     }
 }
 
-impl Default for BufferPooll{
+impl Default for BufferPool{
     fn default() -> Self{
         Self::new()
     }
 }
 
-impl Deref for PoolledBuff<'_>  {
-    type Target = BLOCK;
+impl Deref for PooledBuff<'_>  {
+    type Target = Block;
 
     fn deref(&self) -> &Self::Target{
         self.buff.as_deref().unwrap()
     }
 }
 
-impl DerefMut for PoolledBuff<'_>{
+impl DerefMut for PooledBuff<'_>{
     fn deref_mut(&mut self) -> &mut Self::Target {
        self.buff.as_deref_mut().unwrap()
     }
 }
 
-impl Drop for PoolledBuff<'_> {
+impl Drop for PooledBuff<'_> {
     fn drop(&mut self) {
         if let Some(mut b) = self.buff.take() {
             b.fill(0);
@@ -107,7 +107,7 @@ mod tests{
 
     #[test]
     fn pull_return_only_eight_buffers(){
-        let pull = BufferPooll::default();
+        let pull = BufferPool::default();
         let mut buffers = Vec::new();
         for _ in 0..8{
             buffers.push(pull.take().unwrap())
@@ -118,7 +118,7 @@ mod tests{
 
     #[test]
     fn pull_return_to_buff(){
-        let pull = BufferPooll::default();
+        let pull = BufferPool::default();
         {
             let mut buffers = Vec::new();
                 buffers.push(pull.take());
@@ -130,19 +130,19 @@ mod tests{
 
     #[test]
     fn returned_buffer_is_zeroed(){
-        let pull = BufferPooll::default();
+        let pull = BufferPool::default();
         {
             let mut buff = pull.take().unwrap();
             buff.fill(0x88)
         }
 
-        let all: Vec<PoolledBuff<'_>> = (0..POOLL_BUFFERS).map(|_| pull.take().unwrap()).collect();
+        let all: Vec<PooledBuff<'_>> = (0..POOL_BUFFERS).map(|_| pull.take().unwrap()).collect();
         assert!(all.iter().all(|b| b.iter().all(|&x| x == 0)))
     }
 
     #[test]
     fn peak_tracks_max_simultaneous_buffers() {
-        let pool = BufferPooll::default();
+        let pool = BufferPool::default();
         {
             let _a = pool.take().unwrap();
             let _b = pool.take().unwrap();
@@ -156,8 +156,8 @@ mod tests{
 
     #[test]
     fn tx_images_are_given_once_and_counted() {
-        let pool = BufferPooll::default();
-        assert_eq!(pool.allocated_bytes(), SUPERBLOCK_BUDGET + POOLL_BUFFERS * 4096);
+        let pool = BufferPool::default();
+        assert_eq!(pool.allocated_bytes(), SUPERBLOCK_BUDGET + POOL_BUFFERS * 4096);
         let images = pool.take_tx_images().unwrap();
         assert_eq!(images.len(), 16);
         assert_eq!(pool.allocated_bytes(), MEMORY_BUDGET);
