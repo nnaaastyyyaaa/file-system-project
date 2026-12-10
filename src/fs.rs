@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{ alloc::{alloc_inode, free_inode, persist_superblock}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, Result}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPool,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
+use crate::{ alloc::{alloc_inode, free_inode, persist_superblock}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, Result}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPool,  mkfs::mkfs, move_rules::{check_not_into_descendant, check_victim, parent_nlink_changes}, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
 
 pub const MAX_OPEN_FILES: usize = 64;
 pub const APPEND: u16 = 8;
@@ -15,15 +15,24 @@ pub struct OpenedFile {
     pub flags: u16,
 }
 
-pub struct Fs<D: RawDevice> {
-    pub device: Journal<D>,
-    pub superblock: Superblock,
-    pub pool: BufferPool,
-    pub opened_files: Vec<Option<OpenedFile>>,
-    pub opened_inodes: HashMap<u32, u32>,
-    pub cwd: u32,
-    pub current_user: CurrentUser,
+macro_rules! define_fs {
+    ($vis:vis) => {
+        pub struct Fs<D: RawDevice> {
+            $vis device: Journal<D>,
+            $vis superblock: Superblock,
+            $vis pool: BufferPool,
+            $vis opened_files: Vec<Option<OpenedFile>>,
+            $vis opened_inodes: HashMap<u32, u32>,
+            $vis cwd: u32,
+            $vis current_user: CurrentUser,
+        }
+    };
 }
+
+#[cfg(feature = "test-utils")]
+define_fs!(pub);
+#[cfg(not(feature = "test-utils"))]
+define_fs!(pub(crate));
 
 impl<D: RawDevice> Fs<D> {
     pub fn format_fs(mut device: D, pool: BufferPool, inode_count: Option<u32>) -> Result<Self> {
@@ -738,6 +747,7 @@ impl<D: RawDevice> Fs<D> {
             let (old_name, old_parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, old_path)?;
             let (new_name, new_parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, new_path)?;
             let same_parent = old_parent_id == new_parent_id;
+
             let mut parents: HashMap<u32, Inode> = HashMap::new();
             for id in [old_parent_id, new_parent_id] {
                 if !parents.contains_key(&id) {
@@ -752,23 +762,11 @@ impl<D: RawDevice> Fs<D> {
             let is_dir = old_inode.inode_type == Type::Dir;
 
             if is_dir {
-                let mut cur = new_parent_id;
                 let max_steps = fs.superblock.total_inodes;
-                let mut steps = 0u32;
-                loop {
-                    if cur == old_id {
-                        return Err(FsError::EINVAL);
-                    }
-                    if cur == ROOT_INODE {
-                        break;
-                    }
-                    steps += 1;
-                    if steps > max_steps {
-                        return Err(FsError::CORRUPT);
-                    }
+                check_not_into_descendant(old_id, new_parent_id, ROOT_INODE, max_steps, |cur| {
                     let mut dir = inode_table::read(cur, &mut fs.device, &fs.superblock, &fs.pool)?;
-                    cur = lookup(&mut fs.device, &mut fs.superblock, &mut dir, &fs.pool, "..")?;
-                }
+                    lookup(&mut fs.device, &mut fs.superblock, &mut dir, &fs.pool, "..")
+                })?;
             }
 
             let mut victim: Option<Inode> = None;
@@ -784,23 +782,14 @@ impl<D: RawDevice> Fs<D> {
                         }
                         let mut v = inode_table::read(victim_id, &mut fs.device, &fs.superblock, &fs.pool)?;
                         let victim_is_dir = v.inode_type == Type::Dir;
-                        if is_dir && !victim_is_dir {
-                            return Err(FsError::ENOTDIR);
-                        }
-                        if !is_dir && victim_is_dir {
-                            return Err(FsError::EISDIR);
-                        }
-                        if victim_is_dir {
-                            if fs.cwd == victim_id {
-                                return Err(FsError::EINVAL);
-                            }
-                            let not_empty = directory::list(&mut fs.device, &mut fs.superblock, &mut v, &fs.pool)?
+                        let victim_is_empty = if is_dir && victim_is_dir {
+                            !directory::list(&mut fs.device, &mut fs.superblock, &mut v, &fs.pool)?
                                 .into_iter()
-                                .any(|(_, n)| n != "." && n != "..");
-                            if not_empty {
-                                return Err(FsError::ENOTEMPTY);
-                            }
-                        }
+                                .any(|(_, n)| n != "." && n != "..")
+                        } else {
+                            true
+                        };
+                        check_victim(is_dir, victim_is_dir, fs.cwd == victim_id, victim_is_empty)?;
                         victim = Some(v);
                     }
                     Err(FsError::ENOENT) => {}
@@ -825,14 +814,7 @@ impl<D: RawDevice> Fs<D> {
                 replace_in_entry(&mut fs.device, &mut fs.superblock, &mut old_inode, &fs.pool, "..", new_parent_id)?;
             }
 
-            let mut nlink_changes: Vec<(u32, i32)> = Vec::new();
-            if moved_dir_across {
-                nlink_changes.push((old_parent_id, -1));
-                nlink_changes.push((new_parent_id, 1));
-            }
-            if victim_is_dir {
-                nlink_changes.push((new_parent_id, -1));
-            }
+            let nlink_changes = parent_nlink_changes(old_parent_id, new_parent_id, is_dir, victim_is_dir);
             for &(id, delta) in &nlink_changes {
                 parent_mut(&mut parents, id)?.change_nlink(delta)?;
             }

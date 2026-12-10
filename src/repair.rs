@@ -92,6 +92,12 @@ fn analyze<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPool) -> 
             }
         };
         let expected_parent = a.parent.get(&dir_id).copied().unwrap_or(ROOT_INODE);
+        if !entries.iter().any(|(_, n)| n == ".") {
+            a.bad_dots.push((dir_id, ".", dir_id));
+        }
+        if !entries.iter().any(|(_, n)| n == "..") {
+            a.bad_dots.push((dir_id, "..", expected_parent));
+        }
         for (target, name) in entries {
             if name == "." {
                 *a.links.entry(target).or_insert(0) += 1;
@@ -180,7 +186,10 @@ fn fix_structure<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buffe
 
     for (dir_id, name, correct) in &a.bad_dots {
         let mut dir = inode_table::read(*dir_id, device, sb, pool)?;
-        replace_in_entry(device, sb, &mut dir, pool, name, *correct)?;
+        match replace_in_entry(device, sb, &mut dir, pool, name, *correct) {
+            Err(FsError::ENOENT) => add_entry(device, sb, &mut dir, pool, *correct, name)?,
+            other => other?,
+        }
         report.actions.push(format!("директорія {dir_id}: запис {name:?} тепер вказує на {correct}"));
         changed = true;
     }
@@ -277,9 +286,7 @@ fn rebuild_bitmaps<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buf
 }
 
 fn write_superblock<D: RawDevice>(device: &mut D, sb: &Superblock, pool: &BufferPool) -> Result<()> {
-    let mut buff = pool.take()?;
-    sb.encode(&mut buff);
-    device.write(0, &buff)
+    crate::alloc::persist_superblock(device, pool, sb)
 }
 
 fn ensure_lost_found<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &BufferPool) -> Result<u32> {

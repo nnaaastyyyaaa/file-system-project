@@ -6,6 +6,8 @@ pub const MIB: u64 = 1024 * 1024;
 pub fn new_pool() -> BufferPool {
     BufferPool::new()
 }
+pub const CRASH: FsError = FsError::Io(std::io::ErrorKind::Other);
+
 pub struct FaultyDevice<D: RawDevice> {
     pub inner: D,
     pub ops_left: Option<usize>,
@@ -54,7 +56,7 @@ impl<D: RawDevice> FaultyDevice<D> {
 
     fn count_write(&mut self) -> Result<()> {
         if self.crashed {
-            return Err(FsError::FAULTYCRASH);
+            return Err(CRASH);
         }
         if let Some(n) = self.ops_left.as_mut() {
             if *n == 0 {
@@ -62,7 +64,7 @@ impl<D: RawDevice> FaultyDevice<D> {
                 if self.lose_unsynced {
                     self.lose_unsynced_writes();
                 }
-                return Err(FsError::FAULTYCRASH);
+                return Err(CRASH);
             }
             *n -= 1;
         }
@@ -87,7 +89,7 @@ impl<D: RawDevice> RawDevice for FaultyDevice<D> {
         if self.lose_unsynced {
             self.count_write()?;
         } else if self.crashed {
-            return Err(FsError::FAULTYCRASH);
+            return Err(CRASH);
         }
         self.inner.sync()?;
         self.unsynced.clear();
@@ -120,7 +122,6 @@ fn remove_stale_image_dirs() {
         }
     }
 }
-
 #[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
@@ -170,6 +171,41 @@ pub fn formatted_fs(name: &str, size: u64) -> (TempImage, Fs<FileDevice>) {
     let device = FileDevice::create(image.path(), size).unwrap();
     let fs = Fs::format_fs(device, BufferPool::new(), None).unwrap();
     (image, fs)
+}
+pub struct MemDevice {
+    blocks: Vec<Block>,
+}
+
+impl MemDevice {
+    pub fn new(total_blocks: u32) -> Self {
+        Self { blocks: vec![[0u8; BLOCK_SIZE]; total_blocks as usize] }
+    }
+}
+
+impl RawDevice for MemDevice {
+    fn read(&mut self, n: u32, buff: &mut Block) -> Result<()> {
+        let block = self.blocks.get(n as usize).ok_or(FsError::EINVAL)?;
+        buff.copy_from_slice(block);
+        Ok(())
+    }
+    fn write(&mut self, n: u32, buff: &Block) -> Result<()> {
+        let block = self.blocks.get_mut(n as usize).ok_or(FsError::EINVAL)?;
+        block.copy_from_slice(buff);
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn total_blocks(&self) -> u32 {
+        self.blocks.len() as u32
+    }
+}
+
+pub fn mem_image(size: u64) -> (MemDevice, BufferPool, Superblock) {
+    let mut device = MemDevice::new((size / BLOCK_SIZE as u64) as u32);
+    let pool = BufferPool::new();
+    let superblock = mkfs(&pool, &mut device, None).unwrap();
+    (device, pool, superblock)
 }
 
 pub fn full_image(name: &str, size: u64) -> (FileDevice, BufferPool, Superblock){

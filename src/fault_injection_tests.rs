@@ -1,4 +1,4 @@
-use crate::{ error::FsError, fs::Fs, perm::W, raw_device::{BLOCK_SIZE, FileDevice}, test_utils::{CleanFs, CrashFs, Expect, FaultyDevice, MIB, TempImage, assert_clean, crash_sweep, new_pool, power_loss_sweep},};
+use crate::{ fs::Fs, perm::W, raw_device::{BLOCK_SIZE, FileDevice}, test_utils::{CleanFs, CrashFs, Expect, FaultyDevice, MIB, TempImage, assert_clean, crash_sweep, new_pool, power_loss_sweep},};
 
 const SIZE: u64 = 8 * MIB;
 const REPLAY: usize = 4;
@@ -70,7 +70,7 @@ fn sweep_append_to_new_blocks() {
             let fd = fs.open_fd("/f", W)?;
             let data = vec![7u8; 20 * BLOCK_SIZE];
             if fs.write_fd(fd, &data)? != data.len() as u64 {
-                return Err(FsError::FAULTYCRASH);
+                return Err(crate::test_utils::CRASH);
             }
             fs.close_fd(fd)
         },
@@ -85,7 +85,7 @@ fn sweep_write_two_chunks() {
             let fd = fs.open_fd("/f", W)?;
             let data = vec![7u8; 70 * BLOCK_SIZE];
             if fs.write_fd(fd, &data)? != data.len() as u64 {
-                return Err(FsError::FAULTYCRASH);
+                return Err(crate::test_utils::CRASH);
             }
             fs.close_fd(fd)
         },
@@ -119,7 +119,7 @@ fn sweep_write_by_path_two_chunks() {
         &|fs: &mut CrashFs| {
             let data = vec![7u8; 70 * BLOCK_SIZE];
             if fs.write("/f", 0, &data)? != data.len() as u64 {
-                return Err(FsError::FAULTYCRASH);
+                return Err(crate::test_utils::CRASH);
             }
             Ok(())
         },

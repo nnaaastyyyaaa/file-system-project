@@ -1,4 +1,4 @@
-use crate::{alloc::{alloc_block, alloc_inode, persist_superblock}, bitmap::{BITS_PER_BLOCK, mark_tail_used}, dirent::{ENTRY_SIZE, encode_entry}, error::{FsError, Result}, inode::{Inode, Type, now_ms}, inode_table, layout::Layout, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{alloc::{alloc_block, alloc_inode, persist_superblock}, bitmap::{BITS_PER_BLOCK, mark_tail_used}, dirent::{ENTRY_SIZE, encode_entry}, error::{FsError, Result}, inode::{Inode, Type, now_ms}, inode_table, journal::encode_journal_superblock, layout::Layout, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 
 fn init_bitmap<D: RawDevice>(start: u32, blocks: u32, valid_bits: usize, pool: &BufferPool, device: &mut D) -> Result<()>{
     let full_blocks = valid_bits / BITS_PER_BLOCK ;
@@ -26,6 +26,8 @@ pub fn mkfs<D: RawDevice>(pool: &BufferPool, device: &mut D, inode_count: Option
         device.write(n, &buff)?;
     }
     drop(buff);
+
+    device.write(superblock.journal_start, &encode_journal_superblock(1, 0))?;
 
     init_bitmap(superblock.inode_bitmap_blocks_start, superblock.inode_bitmap_blocks, superblock.total_inodes as usize, pool, device)?;
     init_bitmap(superblock.data_bitmap_blocks_start, superblock.data_bitmap_blocks, superblock.data_table_blocks as usize, pool, device)?;

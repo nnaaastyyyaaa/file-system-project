@@ -16,6 +16,7 @@ pub mod indirection;
 pub mod file_io;
 pub mod directory;
 pub mod fs;
+pub mod move_rules;
 pub mod path;
 pub mod perm;
 pub mod file_system_check;

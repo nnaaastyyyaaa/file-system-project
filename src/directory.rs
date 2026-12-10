@@ -10,7 +10,6 @@ fn scan_entries<D: RawDevice>(
     if !inode.size.is_multiple_of(ENTRY_SIZE as u64) {
         return Err(FsError::CORRUPT);
     }
-
     if inode.size > superblock.data_table_blocks as u64 * BLOCK_SIZE as u64 {
         return Err(FsError::CORRUPT);
     }
@@ -155,11 +154,11 @@ pub fn replace_in_entry<D: RawDevice>(device: &mut D, superblock: &mut Superbloc
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::{inode_table, raw_device::BLOCK_SIZE, test_utils::{MIB, full_image}};
+    use crate::{inode_table, raw_device::BLOCK_SIZE, test_utils::{MIB, mem_image}};
 
     #[test]
     fn lookup_return_id_for_root_after_mkfs(){
-        let (mut device, pool, mut superblock) = full_image("lookup_return_id_for_root_after_mkfs", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
         assert_eq!(lookup(&mut device, &mut superblock, &mut inode, &pool, ".").unwrap(), 1);
         assert_eq!(lookup(&mut device, &mut superblock, &mut inode, &pool, "..").unwrap(), 1);
@@ -168,7 +167,7 @@ mod tests{
 
     #[test]
     fn unknown_name_return_error(){
-        let (mut device, pool, mut superblock) = full_image("unknown_name_return_error", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
         assert_eq!(lookup(&mut device, &mut superblock, &mut inode, &pool, "abcde"), Err(FsError::ENOENT));
         assert_eq!(pool.in_use(), 0)
@@ -176,7 +175,7 @@ mod tests{
 
     #[test]
     fn find_new_written_file(){
-        let (mut device, pool, mut superblock) = full_image("find_new_written_file", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -186,7 +185,7 @@ mod tests{
 
     #[test]
     fn creating_entry_with_existing_name(){
-        let (mut device, pool, mut superblock) = full_image("creating_entry_with_existing_name", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -197,7 +196,7 @@ mod tests{
 
     #[test]
     fn new_entry_correctly_created_in_block() {
-        let (mut device, pool, mut superblock) = full_image("new_entry_correctly_created", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -213,7 +212,7 @@ mod tests{
 
     #[test]
     fn directory_size_increases_correctly() {
-        let (mut device, pool, mut superblock) = full_image("directory_size_increases_correctly", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         for n in 2..BLOCK_SIZE/ENTRY_SIZE{
@@ -231,7 +230,7 @@ mod tests{
 
     #[test]
     fn incoreect_name_is_not_changes_directory() {
-        let (mut device, pool, mut superblock) = full_image("incoreect_name_is_not_changes_directory", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         assert_eq!(add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "a/b"), Err(FsError::EINVAL));
@@ -242,7 +241,7 @@ mod tests{
 
     #[test]
     fn add_entry_writes_changes_to_disk() {
-        let (mut device, pool, mut superblock) = full_image("add_entry_writes_changes_to_disk", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -259,7 +258,7 @@ mod tests{
 
     #[test]
     fn remove_entry_removes_entry_from_directory() {
-        let (mut device, pool, mut superblock) = full_image("remove_entry_removes_entry_from_directory", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -272,7 +271,7 @@ mod tests{
 
     #[test]
     fn removing_root_entries_return_error() {
-        let (mut device, pool, mut superblock) = full_image("remove_root_entries_return_error", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         assert_eq!(remove_entry(&mut device, &mut superblock, &mut root_inode, &pool, "."), Err(FsError::EINVAL));
@@ -285,7 +284,7 @@ mod tests{
 
     #[test]
     fn remove_entry_writes_changes_to_disk() {
-        let (mut device, pool, mut superblock) = full_image("remove_entry_writes_changes_to_disk", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -301,7 +300,7 @@ mod tests{
 
     #[test]
     fn adding_after_removing_writes_to_the_same_place() {
-        let (mut device, pool, mut superblock) = full_image("adding_after_removing_writes_to_the_same_place", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -322,7 +321,7 @@ mod tests{
 
     #[test]
     fn remove_entry_from_second_block() {
-        let (mut device, pool, mut superblock) = full_image("remove_entry_second_block", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut root = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         for n in 2..(BLOCK_SIZE / ENTRY_SIZE) as u32 {
@@ -346,7 +345,7 @@ mod tests{
 
     #[test]
     fn list_after_mkfs_returns_root_entries() {
-        let (mut device, pool, mut superblock) = full_image("list_after_mkfs_returns_root_entries", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         let entries = list(&mut device, &mut superblock, &mut root_inode, &pool).unwrap();
@@ -358,7 +357,7 @@ mod tests{
 
     #[test]
     fn list_shows_added_and_hides_removed(){
-        let (mut device, pool, mut superblock) = full_image("list_shows_added_and_hides_removed", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut root_inode = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         add_entry(&mut device, &mut superblock, &mut root_inode, &pool, 2, "data").unwrap();
@@ -379,7 +378,7 @@ mod tests{
 
     #[test]
     fn list_includes_entries_from_second_block() {
-        let (mut device, pool, mut superblock) = full_image("list_includes_entries_from_second_block", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut root = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
 
         for n in 2..(BLOCK_SIZE / ENTRY_SIZE) as u32 {
@@ -395,7 +394,7 @@ mod tests{
 
     #[test]
     fn replace_in_entry_changes_only_the_named_entry(){
-        let (mut device, pool, mut superblock) = full_image("replace_in_entry_changes_id", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut root = inode_table::read(1, &mut device, &superblock, &pool).unwrap();
         add_entry(&mut device, &mut superblock, &mut root, &pool, 5, "a").unwrap();
         add_entry(&mut device, &mut superblock, &mut root, &pool, 6, "b").unwrap();

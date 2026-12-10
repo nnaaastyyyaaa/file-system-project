@@ -99,12 +99,12 @@ pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&Buf
 
 #[cfg(test)]
 mod test{
-    use crate::{raw_device::BLOCK_SIZE, test_utils::{MIB, full_image}};
+    use crate::{raw_device::BLOCK_SIZE, test_utils::{MIB, mem_image}};
     use super::*;
 
     #[test]
     fn first_inode_returned_correctly() {
-        let (mut img, pool, mut sb) = full_image("alloc_first_inode", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
 
         assert_eq!(alloc_inode(&mut sb, &pool, &mut img), Ok(2));
         assert_eq!(pool.in_use(), 0);
@@ -112,7 +112,7 @@ mod test{
 
     #[test]
     fn first_block_returned_correctly() {
-        let (mut img, pool, mut sb) = full_image("alloc_first_block", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
 
         assert_eq!(alloc_block(&mut sb, &pool, &mut img), Ok(sb.data_table_start + 1));
         assert_eq!(pool.in_use(), 0);
@@ -120,7 +120,7 @@ mod test{
 
     #[test]
     fn alloc_return_released_block() {
-        let (mut img, pool, mut sb) = full_image("released_block", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let bit = alloc_block(&mut sb, &pool, &mut img).unwrap();
         free_block(&mut sb, bit, &pool, &mut img).unwrap();
 
@@ -130,7 +130,7 @@ mod test{
 
     #[test]
     fn alloc_return_released_inode() {
-        let (mut img, pool, mut sb) = full_image("released_inode", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let bit = alloc_inode(&mut sb, &pool, &mut img).unwrap();
         free_inode(&mut sb, bit, &pool, &mut img).unwrap();
 
@@ -140,7 +140,7 @@ mod test{
 
     #[test]
     fn full_inode_bitmap_returns_enospc() {
-        let (mut img, pool, mut sb) = full_image("inode_bitmap_returns_enospc", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         for _ in 0..sb.total_inodes - 1{
             alloc_inode(&mut sb, &pool, &mut img).unwrap();
         }
@@ -150,7 +150,7 @@ mod test{
 
     #[test]
     fn full_block_bitmap_returns_enospc() {
-        let (mut img, pool, mut sb) = full_image("block_bitmap_returns_enospc", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let free_blocks = sb.free_blocks;
         for _ in 0..free_blocks {
             alloc_block(&mut sb, &pool, &mut img).unwrap();
@@ -161,7 +161,7 @@ mod test{
 
     #[test]
     fn block_zeroed_when_allocated() {
-        let (mut img, pool, mut sb) = full_image("zeroed_when_allocated", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let mut bit = alloc_block(&mut sb, &pool, &mut img).unwrap();
         free_block(&mut sb, bit, &pool, &mut img).unwrap();
         let mut buff = pool.take().unwrap();
@@ -180,7 +180,7 @@ mod test{
 
     #[test]
     fn double_block_free_returns_corrupt() {
-        let (mut img, pool, mut sb) = full_image("double_block_free", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let bit = alloc_block(&mut sb, &pool, &mut img).unwrap();
         free_block(&mut sb, bit, &pool, &mut img).unwrap();
 
@@ -190,7 +190,7 @@ mod test{
 
     #[test]
     fn double_inode_free_returns_corrupt() {
-        let (mut img, pool, mut sb) = full_image("double_inode_free", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let bit = alloc_inode(&mut sb, &pool, &mut img).unwrap();
         free_inode(&mut sb, bit, &pool, &mut img).unwrap();
 
@@ -200,7 +200,7 @@ mod test{
 
     #[test]
     fn alloc_bit_starts_from_cursor_block_and_writes_where_it_reads() {
-        let (mut img, pool, _sb) = full_image("alloc_bit_cursor", 4 * MIB);
+        let (mut img, pool, _sb) = mem_image(4 * MIB);
         let start = 200;
 
         let mut buf = [0u8; BLOCK_SIZE] ;
@@ -225,7 +225,7 @@ mod test{
 
     #[test]
     fn alloc_bit_moves_to_next_block_when_current_is_full() {
-        let (mut img, pool, _sb) = full_image("alloc_bit_next_block", 4 * MIB);
+        let (mut img, pool, _sb) = mem_image(4 * MIB);
         let start = 200;
 
         img.write(start + 1, &[0xFFu8; BLOCK_SIZE]).unwrap();
@@ -243,7 +243,7 @@ mod test{
 
     #[test]
     fn alloc_bit_survives_huge_cursor() {
-        let (mut img, pool, _sb) = full_image("alloc_bit_huge_cursor", 4 * MIB);
+        let (mut img, pool, _sb) = mem_image(4 * MIB);
 
         let mut cursor = u32::MAX;
         let mut free = 10;
@@ -254,7 +254,7 @@ mod test{
 
     #[test]
     fn free_bit_clears_the_bit_in_the_right_block() {
-        let (mut img, pool, _sb) = full_image("free_bit_right_block", 4 * MIB);
+        let (mut img, pool, _sb) = mem_image(4 * MIB);
         let start = 200;
         let bit = BITS_PER_BLOCK as u32 + 5;
 
@@ -277,7 +277,7 @@ mod test{
 
     #[test]
     fn alloc_bit_with_a_zero_counter_is_corrupt_and_changes_nothing() {
-        let (mut img, pool, _sb) = full_image("alloc_bit_zero_counter", 4 * MIB);
+        let (mut img, pool, _sb) = mem_image(4 * MIB);
         let start = 200;
         let mut cursor = 0;
         let mut free = 0;
@@ -291,7 +291,7 @@ mod test{
 
     #[test]
     fn free_bit_with_a_counter_at_its_maximum_is_corrupt_and_changes_nothing() {
-        let (mut img, pool, _sb) = full_image("free_bit_max_counter", 4 * MIB);
+        let (mut img, pool, _sb) = mem_image(4 * MIB);
         let start = 200;
         let mut buf = [0u8; BLOCK_SIZE];
         set_bit(&mut buf, 5, true);
@@ -307,7 +307,7 @@ mod test{
 
     #[test]
     fn free_inode_accepts_boundaries_and_updates_counter() {
-        let (mut img, pool, mut sb) = full_image("free_inode_boundaries", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let before = sb.free_inodes;
 
         free_inode(&mut sb, 1, &pool, &mut img).unwrap();
@@ -330,7 +330,7 @@ mod test{
 
     #[test]
     fn free_block_accepts_boundaries_and_updates_counter() {
-        let (mut img, pool, mut sb) = full_image("free_block_boundaries", 4 * MIB);
+        let (mut img, pool, mut sb) = mem_image(4 * MIB);
         let before = sb.free_blocks;
         let first = sb.data_table_start;
 

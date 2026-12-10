@@ -171,7 +171,7 @@ pub fn truncate_file<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::{alloc::alloc_block, raw_device::{BLOCK_SIZE}, test_utils::{MIB, full_image, inode}};
+    use crate::{alloc::alloc_block, raw_device::{BLOCK_SIZE}, test_utils::{MIB, mem_image, inode}};
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8 + 1).collect()
@@ -179,7 +179,7 @@ mod tests{
 
     #[test]
     fn write_then_read_across_block_boundary() {
-        let (mut device, pool, mut superblock) = full_image("fio_write_read_boundary", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -198,7 +198,7 @@ mod tests{
 
     #[test]
     fn dont_read_if_offset_invalid(){
-        let (mut device, pool, mut superblock) = full_image("dont_read_if_offset_invalid", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.direct = [0; 12];
         inode.single_indirect = 0;
@@ -213,7 +213,7 @@ mod tests{
 
     #[test]
     fn read_no_more_than_file_size(){
-        let (mut device, pool, mut superblock) = full_image("read_no_more_than_file_size", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 6000;
         inode.direct = [0; 12];
@@ -231,7 +231,7 @@ mod tests{
 
     #[test]
     fn read_hole_in_the_middle_gives_zeros(){
-        let (mut device, pool, mut superblock) = full_image("read_hole_in_the_middle", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -260,7 +260,7 @@ mod tests{
 
     #[test]
     fn read_into_empty_buffer_returns_zero(){
-        let (mut device, pool, mut superblock) = full_image("read_into_empty_buffer", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -280,7 +280,7 @@ mod tests{
 
     #[test]
     fn works_at_the_boundaries(){
-        let (mut device, pool, mut superblock) = full_image("works_at_the_boundaries", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -303,7 +303,7 @@ mod tests{
 
     #[test]
     fn write_into_empty_file(){
-        let (mut device, pool, mut superblock) = full_image("write_into_empty_file", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.mtime = 0;
@@ -324,7 +324,7 @@ mod tests{
 
     #[test]
     fn write_in_the_middle_of_block_keeps_neighbours(){
-        let (mut device, pool, mut superblock) = full_image("write_in_the_middle_of_block", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -348,7 +348,7 @@ mod tests{
 
     #[test]
     fn write_at_the_start_does_not_shrink_file(){
-        let (mut device, pool, mut superblock) = full_image("write_at_the_start_no_shrink", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -365,7 +365,7 @@ mod tests{
 
     #[test]
     fn write_after_the_end_leaves_zeros_between(){
-        let (mut device, pool, mut superblock) = full_image("write_after_the_end", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -384,7 +384,7 @@ mod tests{
 
     #[test]
     fn write_across_direct_and_indirect_boundary(){
-        let (mut device, pool, mut superblock) = full_image("write_across_direct_indirect", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -402,7 +402,7 @@ mod tests{
 
     #[test]
     fn write_beyond_max_file_size_gives_efbig(){
-        let (mut device, pool, mut superblock) = full_image("write_beyond_max_file_size", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.mtime = 7;
@@ -427,7 +427,7 @@ mod tests{
 
     #[test]
     fn write_on_full_disk_gives_enospc(){
-        let (mut device, pool, mut superblock) = full_image("write_on_full_disk", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.mtime = 7;
@@ -448,7 +448,7 @@ mod tests{
 
     #[test]
     fn partial_write_when_disk_runs_out(){
-        let (mut device, pool, mut superblock) = full_image("partial_write", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.mtime = 0;
@@ -470,7 +470,7 @@ mod tests{
 
     #[test]
     fn truncate_shrink_then_grow_gives_zero_tail(){
-        let (mut device, pool, mut superblock) = full_image("truncate_shrink_then_grow", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -493,7 +493,7 @@ mod tests{
 
     #[test]
     fn truncate_to_block_boundary_frees_blocks(){
-        let (mut device, pool, mut superblock) = full_image("truncate_to_block_boundary", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -516,7 +516,7 @@ mod tests{
 
     #[test]
     fn truncate_to_zero_frees_everything(){
-        let (mut device, pool, mut superblock) = full_image("truncate_to_zero", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -536,7 +536,7 @@ mod tests{
 
     #[test]
     fn truncate_with_hole_in_tail_does_not_touch_superblock(){
-        let (mut device, pool, mut superblock) = full_image("truncate_hole_in_tail", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -562,7 +562,7 @@ mod tests{
 
     #[test]
     fn truncate_to_same_size_changes_nothing(){
-        let (mut device, pool, mut superblock) = full_image("truncate_same_size", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -584,7 +584,7 @@ mod tests{
 
     #[test]
     fn truncate_beyond_max_file_size_gives_efbig(){
-        let (mut device, pool, mut superblock) = full_image("truncate_beyond_max", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.mtime = 5;
@@ -608,7 +608,7 @@ mod tests{
 
     #[test]
     fn truncate_across_indirect_boundary_frees_pointer_block(){
-        let (mut device, pool, mut superblock) = full_image("truncate_across_indirect", 4 *MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 *MIB);
         let mut inode = inode(2);
         inode.size = 0;
         inode.direct = [0; 12];
@@ -635,7 +635,7 @@ mod tests{
 
     #[test]
     fn write_read_across_single_double_boundary() {
-        let (mut device, pool, mut superblock) = full_image("fio_single_double", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
 
         let offset = 1036 * BLOCK_SIZE as u64 - 10;
@@ -652,7 +652,7 @@ mod tests{
 
     #[test]
     fn sparse_write_in_double_zone_allocates_only_needed_blocks() {
-        let (mut device, pool, mut superblock) = full_image("fio_sparse_double", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = superblock.free_blocks;
 
@@ -668,7 +668,7 @@ mod tests{
 
     #[test]
     fn truncate_from_double_zone_frees_everything() {
-        let (mut device, pool, mut superblock) = full_image("fio_trunc_double", 4 * MIB);
+        let (mut device, pool, mut superblock) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = superblock.free_blocks;
 

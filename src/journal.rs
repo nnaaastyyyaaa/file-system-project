@@ -53,6 +53,15 @@ pub fn fnv_update(mut state: u64, bytes: &[u8]) -> u64 {
     }
     state
 }
+pub fn encode_journal_superblock(head_seq: u64, head_pos: u32) -> Block {
+    let mut buff = [0u8; BLOCK_SIZE];
+    put_u32(&mut buff[..], J_MAGIC, JSB_MAGIC);
+    put_u64(&mut buff[..], J_HEAD_SEQ, head_seq);
+    put_u32(&mut buff[..], J_HEAD_POS, head_pos);
+    let sum = fnv_update(fnv_init(), &buff[..J_CHECKSUM]);
+    put_u64(&mut buff[..], J_CHECKSUM, sum);
+    buff
+}
 
 pub struct Journal<D: RawDevice> {
     pub inner: D,
@@ -86,8 +95,10 @@ impl<D: RawDevice> Journal<D> {
             && get_u32(&buff[..], J_HEAD_POS) < ring_len;
         let (head_seq, head_pos) = if jsb_ok {
             (get_u64(&buff[..], J_HEAD_SEQ), get_u32(&buff[..], J_HEAD_POS))
-        } else {
+        } else if buff.iter().all(|&b| b == 0) {
             (1, 0)
+        } else {
+            return Err(FsError::CORRUPT);
         };
 
         Ok(Self {
@@ -156,12 +167,7 @@ impl<D: RawDevice> Journal<D> {
     }
 
     fn write_jsb(&mut self) -> Result<()> {
-        let mut buff = [0u8; BLOCK_SIZE];
-        put_u32(&mut buff[..], J_MAGIC, JSB_MAGIC);
-        put_u64(&mut buff[..], J_HEAD_SEQ, self.head_seq);
-        put_u32(&mut buff[..], J_HEAD_POS, self.head_pos);
-        let sum = fnv_update(fnv_init(), &buff[..J_CHECKSUM]);
-        put_u64(&mut buff[..], J_CHECKSUM, sum);
+        let buff = encode_journal_superblock(self.head_seq, self.head_pos);
         self.inner.write(self.journal_start, &buff)?;
         self.inner.sync()
     }
@@ -450,7 +456,7 @@ impl<D: RawDevice> RawDevice for Journal<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{fs::Fs, test_utils::{FaultyDevice, MIB, assert_clean, filled, full_image, new_pool, read_raw}};
+    use crate::{fs::Fs, test_utils::{FaultyDevice, MIB, assert_clean, filled, mem_image, new_pool, read_raw}};
 
     #[test]
     fn empty_input_gives_initial_value() {
@@ -500,7 +506,7 @@ mod tests {
 
     #[test]
     fn too_small_zone_is_rejected() {
-        let (img, _pool, sb) = full_image("j_small", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         assert_eq!(Journal::new(img, sb.journal_start, MIN_JOURNAL_BLOCKS - 1, &BufferPool::new()).err(), Some(FsError::EINVAL));
     }
 
@@ -514,7 +520,7 @@ mod tests {
 
     #[test]
     fn commit_is_durable_in_log_and_applied_only_by_checkpoint() {
-        let (img, pool, sb) = full_image("j_commit", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(base, 1), (base + 1, 2), (base + 2, 3)]);
@@ -538,7 +544,7 @@ mod tests {
 
     #[test]
     fn checkpoint_writes_each_block_once_with_the_latest_image() {
-        let (img, pool, sb) = full_image("j_dedup", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(FaultyDevice::new(img), sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         for round in 1..=5u8 {
@@ -555,7 +561,7 @@ mod tests {
 
     #[test]
     fn checkpoint_without_pending_writes_nothing() {
-        let (img, _pool, sb) = full_image("j_idle_cp", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(FaultyDevice::new(img), sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.checkpoint().unwrap();
         assert_eq!(j.inner.writes_done, 0);
@@ -563,7 +569,7 @@ mod tests {
 
     #[test]
     fn several_transactions_are_replayed_in_order() {
-        let (img, pool, sb) = full_image("j_replay_many", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(base, 1), (base + 1, 1)]);
@@ -581,7 +587,7 @@ mod tests {
 
     #[test]
     fn replay_stops_at_the_first_broken_record() {
-        let (img, pool, sb) = full_image("j_replay_torn", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(base, 1)]);
@@ -599,7 +605,7 @@ mod tests {
 
     #[test]
     fn ring_wraps_and_checkpoints_when_full() {
-        let (img, pool, sb) = full_image("j_wrap", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         let mut expected = std::collections::HashMap::new();
@@ -641,7 +647,7 @@ mod tests {
     #[test]
     fn records_of_an_earlier_lap_are_not_replayed() {
         const BLOCKS: u32 = 15;
-        let (img, pool, sb) = full_image("j_old_lap", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         assert_eq!(j.ring_len() % (BLOCKS + 2), 0, "записи мають рівно заповнювати кільце");
@@ -663,7 +669,7 @@ mod tests {
 
     #[test]
     fn direct_write_flushes_pending_log_first() {
-        let (img, pool, sb) = full_image("j_direct_flush", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(base, 1)]);
@@ -676,7 +682,7 @@ mod tests {
 
     #[test]
     fn write_data_over_a_block_with_pending_image_is_not_overwritten_by_replay() {
-        let (img, pool, sb) = full_image("j_data_over_meta", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 4;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(t, 7)]);
@@ -689,8 +695,8 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_journal_superblock_falls_back_to_empty_ring() {
-        let (img, pool, sb) = full_image("j_bad_jsb", 4 * MIB);
+    fn corrupt_journal_superblock_is_corrupt() {
+        let (img, pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(sb.data_table_start, 1)]);
         j.checkpoint().unwrap();
@@ -699,13 +705,29 @@ mod tests {
         let mut garbage = read_raw(&mut j.inner, sb.journal_start);
         garbage[3] ^= 0xFF;
         j.inner.write(sb.journal_start, &garbage).unwrap();
-        let j2 = Journal::new(j.inner, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
-        assert_eq!((j2.head_seq, j2.head_pos), (1, 0));
+        let res = Journal::new(j.inner, sb.journal_start, sb.journal_blocks, &BufferPool::new()).map(|_| ());
+        assert_eq!(res, Err(FsError::CORRUPT));
+    }
+
+    #[test]
+    fn mkfs_writes_a_valid_journal_superblock_of_an_empty_ring() {
+        let (mut img, _pool, sb) = mem_image(4 * MIB);
+        assert_eq!(read_raw(&mut img, sb.journal_start), encode_journal_superblock(1, 0));
+        let j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
+        assert_eq!((j.head_seq, j.head_pos), (1, 0));
+    }
+
+    #[test]
+    fn all_zero_journal_superblock_of_an_older_image_is_an_empty_ring() {
+        let (mut img, _pool, sb) = mem_image(4 * MIB);
+        img.write(sb.journal_start, &[0u8; BLOCK_SIZE]).unwrap();
+        let j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
+        assert_eq!((j.head_seq, j.head_pos), (1, 0));
     }
 
     #[test]
     fn replay_rejects_corrupted_image() {
-        let (img, pool, sb) = full_image("j_replay_bad_img", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -724,7 +746,7 @@ mod tests {
 
     #[test]
     fn replay_discards_record_with_mismatched_header_tx() {
-        let (img, pool, sb) = full_image("j_replay_hdr_tx", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -745,7 +767,7 @@ mod tests {
 
     #[test]
     fn replay_discards_record_with_bad_header_magic() {
-        let (img, pool, sb) = full_image("j_replay_hdr_magic", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -761,14 +783,14 @@ mod tests {
 
     #[test]
     fn failure_before_commit_record_rolls_back_cleanly() {
-        let (img, pool, sb) = full_image("j_fail_early", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(FaultyDevice::new(img), sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
         j.write(t, &filled(0xAB)).unwrap();
 
         j.inner.ops_left = Some(1);
-        assert_eq!(j.commit(&pool), Err(FsError::FAULTYCRASH));
+        assert_eq!(j.commit(&pool), Err(crate::test_utils::CRASH));
         assert!(!j.active && !j.poisoned);
         assert_eq!((j.tx_id, j.used, j.pending_blocks()), (1, 0, 0));
         j.inner.power_on();
@@ -776,14 +798,14 @@ mod tests {
 
     #[test]
     fn failure_of_the_commit_record_poisons_and_replay_drops_the_transaction() {
-        let (img, pool, sb) = full_image("j_fail_commit", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(FaultyDevice::new(img), sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
         j.write(t, &filled(0xAB)).unwrap();
 
         j.inner.ops_left = Some(2);
-        assert_eq!(j.commit(&pool), Err(FsError::FAULTYCRASH));
+        assert_eq!(j.commit(&pool), Err(crate::test_utils::CRASH));
         assert!(j.poisoned && !j.active);
         assert_eq!(j.begin(), Err(FsError::EROFS));
         let mut seen = [1u8; BLOCK_SIZE];
@@ -799,13 +821,13 @@ mod tests {
 
     #[test]
     fn failure_inside_checkpoint_poisons_and_replay_finishes_it() {
-        let (img, pool, sb) = full_image("j_fail_checkpoint", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(FaultyDevice::new(img), sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         commit_values(&mut j, &pool, &[(base, 1), (base + 1, 2), (base + 2, 3)]);
 
         j.inner.ops_left = Some(1);
-        assert_eq!(j.checkpoint(), Err(FsError::FAULTYCRASH));
+        assert_eq!(j.checkpoint(), Err(crate::test_utils::CRASH));
         assert!(j.poisoned);
 
         let mut dev = j.inner;
@@ -820,7 +842,7 @@ mod tests {
     #[test]
     fn crash_at_every_write_of_checkpoint_and_wrap_is_recoverable() {
         for k in 0..40 {
-            let (img, pool, sb) = full_image(&format!("j_cp_sweep_{k}"), 4 * MIB);
+            let (img, pool, sb) = mem_image(4 * MIB);
             let base = sb.data_table_start + 10;
             let mut j = Journal::new(FaultyDevice::new(img), sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
             commit_values(&mut j, &pool, &[(base, 1), (base + 1, 1)]);
@@ -841,7 +863,7 @@ mod tests {
 
     #[test]
     fn safe_point_commits_and_opens_new_tx() {
-        let (img, pool, sb) = full_image("j_safe_point", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -864,7 +886,7 @@ mod tests {
 
     #[test]
     fn write_without_tx_goes_direct() {
-        let (img, _pool, sb) = full_image("j_direct", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.write(t, &filled(7)).unwrap();
@@ -873,7 +895,7 @@ mod tests {
 
     #[test]
     fn read_sees_uncommitted_abort_discards() {
-        let (img, _pool, sb) = full_image("j_abort", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -886,7 +908,7 @@ mod tests {
 
     #[test]
     fn same_block_uses_one_slot_and_17th_is_full() {
-        let (img, _pool, sb) = full_image("j_full", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -902,7 +924,7 @@ mod tests {
 
     #[test]
     fn state_errors() {
-        let (img, pool, sb) = full_image("j_state", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         assert_eq!(j.abort(), Err(FsError::NOTX));
         assert_eq!(j.commit(&pool), Err(FsError::NOTX));
@@ -912,7 +934,7 @@ mod tests {
 
     #[test]
     fn journal_zone_is_protected() {
-        let (img, _pool, sb) = full_image("j_zone", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         assert_eq!(j.write(sb.journal_start, &filled(1)), Err(FsError::EINVAL));
         assert_eq!(j.write(sb.journal_start + sb.journal_blocks - 1, &filled(1)), Err(FsError::EINVAL));
@@ -921,7 +943,7 @@ mod tests {
 
     #[test]
     fn write_data_bypasses_tx() {
-        let (img, _pool, sb) = full_image("j_write_data", 4 * MIB);
+        let (img, _pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -932,7 +954,7 @@ mod tests {
 
     #[test]
     fn empty_commit_just_closes() {
-        let (img, pool, sb) = full_image("j_empty", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
         j.commit(&pool).unwrap();
@@ -941,7 +963,7 @@ mod tests {
 
     #[test]
     fn replay_without_commit_does_nothing() {
-        let (img, pool, sb) = full_image("j_replay_none", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         assert_eq!(j.replay(&pool), Ok(false));
         assert_eq!(pool.in_use(), 0);
@@ -949,7 +971,7 @@ mod tests {
 
     #[test]
     fn replay_applies_after_crash_and_is_idempotent() {
-        let (img, pool, sb) = full_image("j_replay", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let t = sb.data_table_start + 3;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
@@ -967,7 +989,7 @@ mod tests {
 
     #[test]
     fn replay_rejects_target_inside_journal() {
-        let (img, pool, sb) = full_image("j_replay_bad_target", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         j.begin().unwrap();
         j.write(sb.data_table_start + 3, &filled(0xAB)).unwrap();
@@ -991,7 +1013,7 @@ mod tests {
     #[test]
     fn failure_at_any_point_of_commit_is_recoverable() {
         for k in 0..64 {
-            let (img, _p, _sb) = full_image(&format!("fail_sweep_{k}"), 4 * MIB);
+            let (img, _p, _sb) = mem_image(4 * MIB);
             let mut fs = Fs::mount(FaultyDevice::new(img), new_pool()).unwrap();
 
             fs.device.inner.ops_left = Some(k);
@@ -1014,7 +1036,7 @@ mod tests {
 
     #[test]
     fn safe_point_without_tx_is_notx() {
-        let (img, pool, sb) = full_image("j_safe_point_notx", 4 * MIB);
+        let (img, pool, sb) = mem_image(4 * MIB);
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         assert_eq!(j.safe_point(&pool), Err(FsError::NOTX));
     }

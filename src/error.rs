@@ -17,7 +17,6 @@ pub enum FsError{
     ELOOP,
     ENAMETOOLONG,
     EROFS,
-    FAULTYCRASH,
     CORRUPT,
     TXFULL,
     TXACTIVE,

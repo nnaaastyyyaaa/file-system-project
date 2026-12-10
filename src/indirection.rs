@@ -296,11 +296,11 @@ mod tests{
     use super::*;
     use std::collections::HashSet;
 
-use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{free_blocks_from, resolve_block}, raw_device::RawDevice, test_utils::{MIB, full_image, inode}};
+use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{free_blocks_from, resolve_block}, raw_device::RawDevice, test_utils::{MIB, mem_image, inode}};
 
     #[test]
     fn trying_to_read_hole_do_nothing(){
-        let (mut file_device, pool, mut superblock) = full_image("check_reading_hole", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 8..12{
@@ -315,7 +315,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn direct_allocate_works(){
-        let (mut file_device, pool, mut superblock) = full_image("direct_allocate", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -333,7 +333,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn allocate_same_block_twice_works_correctly(){
-        let (mut file_device, pool, mut superblock) = full_image("allocate_same_block_twice", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -352,7 +352,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn allocate_write_then_read_same_data(){
-        let (mut file_device, pool, mut superblock) = full_image("allocate_write_then_read", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -366,7 +366,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn different_logical_blocks_get_different_physical() {
-        let (mut file_device, pool, mut superblock) = full_image("different_logical_blocks", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         let mut blocks = Vec::new();
@@ -382,7 +382,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn indirection_first_allocate_creates_two_new_blocks() {
-        let (mut file_device, pool, mut superblock) = full_image("indirection_first_allocate", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         let n_blocks = superblock.free_blocks;
@@ -394,7 +394,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn indirection_with_existing_single_indirect_creates_one_new_block() {
-        let (mut file_device, pool, mut superblock) = full_image("indirection_with_existing_single_indirect", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         
@@ -408,7 +408,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn allocate_creates_blocks_on_disk() {
-        let (mut file_device, pool, mut superblock) = full_image("allocate_creates_blocks_on_disk", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         let n = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 12).unwrap();
@@ -423,7 +423,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn allocate_in_hole_indirect_left_both_sides_free() {
-        let (mut file_device, pool, mut superblock) = full_image("allocate_in_hole_indirect", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         let a = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 15).unwrap();
@@ -436,8 +436,8 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         assert_eq!(pool.in_use(), 0);
     }
 
-    fn empty_inode(name: &str) -> (crate::raw_device::FileDevice, BufferPool, Superblock, Inode, u32) {
-        let (file_device, pool, superblock) = full_image(name, 4 * MIB);
+    fn empty_inode() -> (crate::test_utils::MemDevice, BufferPool, Superblock, Inode, u32) {
+        let (file_device, pool, superblock) = mem_image(4 * MIB);
         let mut inode = inode(2);
         inode.single_indirect = 0;
         inode.direct = [0; 12];
@@ -447,7 +447,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn last_direct_block_takes_one_block() {
-        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_last_direct");
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode();
         resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 11).unwrap();
         assert_eq!(sb.free_blocks, free - 1);
         assert_eq!(pool.in_use(), 0);
@@ -455,7 +455,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn first_single_indirect_block_takes_a_pointer_block_too() {
-        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_first_single");
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode();
         resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 12).unwrap();
         assert_eq!(sb.free_blocks, free - 2);
         assert_ne!(inode.single_indirect, 0);
@@ -464,7 +464,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn last_single_indirect_block_reuses_the_pointer_block() {
-        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_last_single");
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode();
         resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 12).unwrap();
         resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 1035).unwrap();
         assert_eq!(sb.free_blocks, free - 3, "1035 is still in the single-indirect zone");
@@ -474,7 +474,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn first_double_indirect_block_takes_two_pointer_blocks() {
-        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_first_double");
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode();
         assert_eq!(resolve_block(&mut d, &pool, &mut sb, &mut inode, false, 1036), Ok(0), "a hole without allocation");
         assert_eq!(sb.free_blocks, free);
         resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 1036).unwrap();
@@ -486,7 +486,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn block_past_the_maximum_is_efbig() {
-        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_past_max");
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode();
         assert_eq!(resolve_block(&mut d, &pool, &mut sb, &mut inode, true, MAX_BLOCKS), Err(FsError::EFBIG));
         assert_eq!(sb.free_blocks, free);
         assert_eq!(pool.in_use(), 0);
@@ -494,7 +494,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn out_of_space_propagates(){
-        let (mut file_device, pool, mut superblock) = full_image("out_of_space", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         let free_blocks = superblock.free_blocks;
@@ -508,7 +508,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn full_free_blocks_from_works(){
-        let (mut file_device, pool, mut superblock) = full_image("full_free_blocks", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         let n_blocks = superblock.free_blocks;
@@ -525,7 +525,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_from_13_dont_touch_previous_blocks(){
-        let (mut file_device, pool, mut superblock) = full_image("ree_from_13", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -546,7 +546,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_from_12_drops_single_indirect(){
-        let (mut file_device, pool, mut superblock) = full_image("free_from_12", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = crate::inode::Inode::empty(2);
         let free_before = superblock.free_blocks;
 
@@ -563,7 +563,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_from_5_drops_blocks_correctly(){
-        let (mut file_device, pool, mut superblock) = full_image("ree_from_5", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -581,7 +581,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_on_empty_or_invalid_number_inode(){
-        let (mut file_device, pool, mut superblock) = full_image("ree_on_empty_or_invalid_number", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -597,7 +597,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_twice_is_safe(){
-        let (mut file_device, pool, mut superblock) = full_image("free_twice_is_safe", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -612,7 +612,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_then_allocate_works(){
-        let (mut file_device, pool, mut superblock) = full_image("free_then_allocate", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -629,7 +629,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn superblock_on_disk_matches_after_operations(){
-        let (mut file_device, pool, mut superblock) = full_image("superblock_on_disk", 4*MIB);
+        let (mut file_device, pool, mut superblock) = mem_image(4*MIB);
         let mut inode = inode(2);
 
         for n in 0..12{
@@ -654,7 +654,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn double_allocation_costs() {
-        let (mut dev, pool, mut sb) = full_image("dbl_alloc_costs", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -673,7 +673,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn double_last_block_and_triple_first_block_boundary() {
-        let (mut dev, pool, mut sb) = full_image("dbl_trp_boundary", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -692,7 +692,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn max_block_boundary() {
-        let (mut dev, pool, mut sb) = full_image("max_block", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -711,7 +711,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn triple_allocation_costs() {
-        let (mut dev, pool, mut sb) = full_image("trp_alloc_costs", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
         let p = POINTERS_PER_BLOCK;
@@ -729,7 +729,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn triple_same_block_twice_and_distinct_blocks() {
-        let (mut dev, pool, mut sb) = full_image("trp_same", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let p = POINTERS_PER_BLOCK;
 
@@ -746,7 +746,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn triple_hole_is_not_allocated_on_read() {
-        let (mut dev, pool, mut sb) = full_image("trp_hole", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -762,7 +762,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn triple_free_from_frees_only_the_tail_and_prunes_pointer_blocks() {
-        let (mut dev, pool, mut sb) = full_image("trp_free_tail", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
         let p = POINTERS_PER_BLOCK;
@@ -785,7 +785,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_from_triple_start_keeps_double_zone() {
-        let (mut dev, pool, mut sb) = full_image("trp_keeps_double", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -801,7 +801,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn free_from_zero_frees_every_zone_including_triple() {
-        let (mut dev, pool, mut sb) = full_image("trp_free_all", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -818,7 +818,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn triple_enospc_in_the_middle_is_recoverable() {
-        let (mut dev, pool, mut sb) = full_image("trp_enospc", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -840,7 +840,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn last_allocated_block_finds_rightmost_data_block() {
-        let (mut dev, pool, mut sb) = full_image("last_alloc", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         assert_eq!(last_allocated_block(&mut dev, &pool, &inode).unwrap(), None);
 
@@ -855,7 +855,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn last_allocated_block_ignores_empty_pointer_blocks() {
-        let (mut dev, pool, mut sb) = full_image("last_alloc_empty", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         resolve_block(&mut dev, &pool, &mut sb, &mut inode, true, 7).unwrap();
 
@@ -865,7 +865,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn walk_blocks_reports_roles_and_logical_numbers() {
-        let (mut dev, pool, mut sb) = full_image("walk_roles", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let wanted = [0u32, 11, 12, SINGLE_INDIRECT_END, DOUBLE_INDIRECT_END + 3, MAX_BLOCKS - 1];
         let mut physical = Vec::new();
@@ -888,7 +888,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn double_enospc_in_the_middle_is_recoverable() {
-        let (mut dev, pool, mut sb) = full_image("dbl_enospc", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
 
         let free = sb.free_blocks;
@@ -916,7 +916,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         let cases = [(0u32, 10u32), (12, 9), (13, 7), (1036, 7), (1037, 4), (2060, 3), (2061, 1)];
 
         for (from, expected) in cases {
-            let (mut dev, pool, mut sb) = full_image(&format!("dbl_free_{from}"), 4 * MIB);
+            let (mut dev, pool, mut sb) = mem_image(4 * MIB);
             let mut inode = Inode::empty(2);
             let start = sb.free_blocks;
 
@@ -952,7 +952,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
 
     #[test]
     fn double_free_then_allocate_again() {
-        let (mut dev, pool, mut sb) = full_image("dbl_free_realloc", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
         let start = sb.free_blocks;
 
@@ -972,7 +972,7 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
     fn max_blocks_matches_the_pointer_layout() {
         assert_eq!(MAX_BLOCKS, 1_074_791_436);
 
-        let (mut dev, pool, mut sb) = full_image("max_blocks_literal", 4 * MIB);
+        let (mut dev, pool, mut sb) = mem_image(4 * MIB);
         let mut inode = Inode::empty(2);
 
         assert_ne!(resolve_block(&mut dev, &pool, &mut sb, &mut inode, true, 5_000).unwrap(), 0);

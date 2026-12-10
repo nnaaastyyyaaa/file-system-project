@@ -273,6 +273,11 @@ mod tests{
     }
 
     #[test]
+    fn contract_mem_device() {
+        check_contract(&mut crate::test_utils::MemDevice::new(8));
+    }
+
+    #[test]
     fn contract_faulty_device() {
         use crate::test_utils::FaultyDevice;
         let path = temp_image("contract_faulty_device");
@@ -293,7 +298,7 @@ mod tests{
         device.write(2, &block(2)).unwrap();
         device.write(3, &block(3)).unwrap();
         device.ops_left = Some(0);
-        assert_eq!(device.sync(), Err(FsError::FAULTYCRASH));
+        assert_eq!(device.sync(), Err(crate::test_utils::CRASH));
 
         let mut disk = FileDevice::open(path.to_str().unwrap()).unwrap();
         let mut out = [0u8; BLOCK_SIZE];

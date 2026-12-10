@@ -26,12 +26,24 @@ fn claim_blocks<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &Su
     Ok(())
 }
 
+fn check_dot_entries(dir: u32, entries: &[(u32, String)], parent_of: &HashMap<u32, u32>, problems: &mut Vec<String>) {
+    let parent = parent_of.get(&dir).copied().unwrap_or(ROOT_INODE);
+    for (name, expected) in [(".", dir), ("..", parent)] {
+        let targets: Vec<u32> = entries.iter().filter(|(_, n)| n == name).map(|(id, _)| *id).collect();
+        if targets != [expected] {
+            problems.push(format!("directory {dir}: entries {name:?} point to {targets:?}, expected [{expected}]"));
+        }
+    }
+}
+
 pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &BufferPool) -> Result<Vec<String>>{
     let mut visited:HashSet<u32> = HashSet::new();
     let mut inode_queue:VecDeque<u32> = VecDeque::new();
     let mut inode_nlink_counters:HashMap<u32, u32> = HashMap::new();
     let mut inode_blocks: HashMap<u32, u32> = HashMap::new();
     let mut problems:Vec<String>  = Vec::new();
+    let mut parent_of: HashMap<u32, u32> = HashMap::new();
+    parent_of.insert(ROOT_INODE, ROOT_INODE);
 
     inode_queue.push_front(ROOT_INODE);
 
@@ -45,8 +57,12 @@ pub fn fsck<D: RawDevice>(device: &mut D, superblock: &mut Superblock, pool: &Bu
 
         if curr_inode.inode_type == Type::Dir {
             let entries = directory::list(device, superblock, &mut curr_inode, pool)?;
+            check_dot_entries(curr_inode_id, &entries, &parent_of, &mut problems);
             for entry in entries {
                 *inode_nlink_counters.entry(entry.0).or_insert(0) += 1;
+                if entry.1 != "." && entry.1 != ".." {
+                    parent_of.entry(entry.0).or_insert(curr_inode_id);
+                }
                 inode_queue.push_front(entry.0);
             }
         }
