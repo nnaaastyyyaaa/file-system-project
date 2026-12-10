@@ -184,14 +184,27 @@ mod with_proptest {
         ]
     }
 
+    fn run_with_time_limit(ops: Vec<Op>) -> Result<(), String> {
+        let limit = std::time::Duration::from_secs(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_sequence(&ops));
+        });
+        match rx.recv_timeout(limit) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("a case ran for more than {limit:?}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the case panicked".to_string()),
+        }
+    }
+
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
+        #![proptest_config(ProptestConfig { cases: 64, max_shrink_iters: 0, ..ProptestConfig::default() })]
 
         #[test]
         fn invariants_hold_after_every_operation(
             ops in proptest::collection::vec(op_strategy(), 1..40)
         ) {
-            run_sequence(&ops).map_err(TestCaseError::fail)?;
+            run_with_time_limit(ops).map_err(TestCaseError::fail)?;
         }
     }
 }

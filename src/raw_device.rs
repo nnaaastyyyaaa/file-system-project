@@ -172,7 +172,7 @@ mod tests{
 
         remove_file(str_path).unwrap();
 
-        assert!(FileDevice::open(str_path).is_err());
+        assert!(matches!(FileDevice::open(str_path), Err(FsError::Io(std::io::ErrorKind::NotFound))));
     }
 
     #[test]

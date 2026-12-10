@@ -360,7 +360,7 @@ impl<D: RawDevice> Fs<D> {
                 return Err(FsError::CORRUPT);
             }
 
-            inode.nlink = inode.nlink.checked_add(1).ok_or(FsError::CORRUPT)?;
+            inode.change_nlink(1)?;
             inode.ctime = now_ms();
             inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
             add_entry(&mut fs.device, &mut fs.superblock, &mut parent2, &fs.pool, inode.id, &name2)?;
@@ -391,7 +391,7 @@ impl<D: RawDevice> Fs<D> {
                 return Err(FsError::EISDIR);
             }
 
-            inode.nlink = inode.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
+            inode.change_nlink(-1)?;
             inode.ctime = now_ms();
 
             remove_entry(&mut fs.device, &mut fs.superblock, &mut parent, &fs.pool, &name)?;
@@ -654,7 +654,7 @@ impl<D: RawDevice> Fs<D> {
             add_entry(&mut fs.device, &mut fs.superblock, &mut dir, &fs.pool, inode_id, ".")?;
             add_entry(&mut fs.device, &mut fs.superblock, &mut dir, &fs.pool, parent_id, "..")?;
 
-            parent.nlink = parent.nlink.checked_add(1).ok_or(FsError::CORRUPT)?;
+            parent.change_nlink(1)?;
             inode_table::write(&parent, &mut fs.device, &fs.superblock, &fs.pool)?;
             add_entry(&mut fs.device, &mut fs.superblock, &mut parent, &fs.pool, inode_id, &name)?;
 
@@ -687,7 +687,7 @@ impl<D: RawDevice> Fs<D> {
             inode.nlink = 0;
             inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool)?;
 
-            parent.nlink = parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
+            parent.change_nlink(-1)?;
             inode_table::write(&parent, &mut fs.device, &fs.superblock, &fs.pool)?;
 
             let freed = fs.retire_in_tx(&mut inode, reclaim)?;
@@ -749,18 +749,16 @@ impl<D: RawDevice> Fs<D> {
             let (new_name, new_parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, new_path)?;
             let same_parent = old_parent_id == new_parent_id;
 
-            let mut old_parent = inode_table::read(old_parent_id, &mut fs.device, &fs.superblock, &fs.pool)?;
-            check_access(&old_parent, &fs.current_user, W | X)?;
-
-            let mut new_parent_own;
-            if !same_parent {
-                new_parent_own = Some(inode_table::read(new_parent_id, &mut fs.device, &fs.superblock, &fs.pool)?);
-                check_access(new_parent_own.as_ref().unwrap(), &fs.current_user, W | X)?;
-            } else {
-                new_parent_own = None;
+            let mut parents: HashMap<u32, Inode> = HashMap::new();
+            for id in [old_parent_id, new_parent_id] {
+                if !parents.contains_key(&id) {
+                    let dir = inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool)?;
+                    check_access(&dir, &fs.current_user, W | X)?;
+                    parents.insert(id, dir);
+                }
             }
 
-            let old_id = lookup(&mut fs.device, &mut fs.superblock, &mut old_parent, &fs.pool, &old_name)?;
+            let old_id = lookup(&mut fs.device, &mut fs.superblock, parent_mut(&mut parents, old_parent_id)?, &fs.pool, &old_name)?;
             let mut old_inode = inode_table::read(old_id, &mut fs.device, &fs.superblock, &fs.pool)?;
             let is_dir = old_inode.inode_type == Type::Dir;
 
@@ -786,10 +784,7 @@ impl<D: RawDevice> Fs<D> {
 
             let mut victim: Option<Inode> = None;
             {
-                let target_parent = match new_parent_own.as_mut() {
-                    Some(p) => p,
-                    None => &mut old_parent,
-                };
+                let target_parent = parent_mut(&mut parents, new_parent_id)?;
                 match lookup(&mut fs.device, &mut fs.superblock, target_parent, &fs.pool, &new_name) {
                     Ok(victim_id) => {
                         if !replace {
@@ -825,17 +820,14 @@ impl<D: RawDevice> Fs<D> {
             }
 
             {
-                let target_parent = match new_parent_own.as_mut() {
-                    Some(p) => p,
-                    None => &mut old_parent,
-                };
+                let target_parent = parent_mut(&mut parents, new_parent_id)?;
                 if victim.is_some() {
                     replace_in_entry(&mut fs.device, &mut fs.superblock, target_parent, &fs.pool, &new_name, old_id)?;
                 } else {
                     add_entry(&mut fs.device, &mut fs.superblock, target_parent, &fs.pool, old_id, &new_name)?;
                 }
             }
-            remove_entry(&mut fs.device, &mut fs.superblock, &mut old_parent, &fs.pool, &old_name)?;
+            remove_entry(&mut fs.device, &mut fs.superblock, parent_mut(&mut parents, old_parent_id)?, &fs.pool, &old_name)?;
 
             let moved_dir_across = is_dir && !same_parent;
             let victim_is_dir = matches!(&victim, Some(v) if v.inode_type == Type::Dir);
@@ -844,40 +836,37 @@ impl<D: RawDevice> Fs<D> {
                 replace_in_entry(&mut fs.device, &mut fs.superblock, &mut old_inode, &fs.pool, "..", new_parent_id)?;
             }
 
-            if same_parent {
-                if victim_is_dir {
-                    old_parent.nlink = old_parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
-                    inode_table::write(&old_parent, &mut fs.device, &fs.superblock, &fs.pool)?;
-                }
-            } else {
-                if moved_dir_across {
-                    old_parent.nlink = old_parent.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
-                    inode_table::write(&old_parent, &mut fs.device, &fs.superblock, &fs.pool)?;
-                }
-                if let Some(p) = new_parent_own.as_mut() {
-                    let mut changed = false;
-                    if moved_dir_across {
-                        p.nlink = p.nlink.checked_add(1).ok_or(FsError::CORRUPT)?;
-                        changed = true;
-                    }
-                    if victim_is_dir {
-                        p.nlink = p.nlink.checked_sub(1).ok_or(FsError::CORRUPT)?;
-                        changed = true;
-                    }
-                    if changed {
-                        inode_table::write(p, &mut fs.device, &fs.superblock, &fs.pool)?;
-                    }
+            let mut nlink_changes: Vec<(u32, i32)> = Vec::new();
+            if moved_dir_across {
+                nlink_changes.push((old_parent_id, -1));
+                nlink_changes.push((new_parent_id, 1));
+            }
+            if victim_is_dir {
+                nlink_changes.push((new_parent_id, -1));
+            }
+            for &(id, delta) in &nlink_changes {
+                parent_mut(&mut parents, id)?.change_nlink(delta)?;
+            }
+            // Кожну змінену теку записуємо один раз.
+            let mut written: Vec<u32> = Vec::new();
+            for &(id, _) in &nlink_changes {
+                if !written.contains(&id) {
+                    inode_table::write(parent_mut(&mut parents, id)?, &mut fs.device, &fs.superblock, &fs.pool)?;
+                    written.push(id);
                 }
             }
 
             let now = now_ms();
             old_inode.ctime = now;
-            old_inode.mtime = now;
             inode_table::write(&old_inode, &mut fs.device, &fs.superblock, &fs.pool)?;
 
             let mut result = None;
             if let Some(mut v) = victim {
-                v.nlink = if victim_is_dir { 0 } else { v.nlink.checked_sub(1).ok_or(FsError::CORRUPT)? };
+                if victim_is_dir {
+                    v.nlink = 0;
+                } else {
+                    v.change_nlink(-1)?;
+                }
                 v.ctime = now;
                 inode_table::write(&v, &mut fs.device, &fs.superblock, &fs.pool)?;
                 let freed = fs.retire_in_tx(&mut v, reclaim)?;
@@ -964,4 +953,8 @@ impl<D: RawDevice> Fs<D> {
         }
         String::from_utf8(buff).map_err(|_| FsError::CORRUPT)
     }
+}
+
+fn parent_mut(parents: &mut HashMap<u32, Inode>, id: u32) -> Result<&mut Inode> {
+    parents.get_mut(&id).ok_or(FsError::CORRUPT)
 }

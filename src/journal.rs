@@ -640,21 +640,23 @@ mod tests {
 
     #[test]
     fn records_of_an_earlier_lap_are_not_replayed() {
+        const BLOCKS: u32 = 15;
         let (img, pool, sb) = full_image("j_old_lap", 4 * MIB);
         let base = sb.data_table_start + 10;
         let mut j = Journal::new(img, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
+        assert_eq!(j.ring_len() % (BLOCKS + 2), 0, "записи мають рівно заповнювати кільце");
         for round in 0..40u8 {
-            let writes: Vec<(u32, u8)> = (0..8u32).map(|k| (base + k, round + 1)).collect();
+            let writes: Vec<(u32, u8)> = (0..BLOCKS).map(|k| (base + k, round + 1)).collect();
             commit_values(&mut j, &pool, &writes);
         }
         j.checkpoint().unwrap();
         assert_eq!(j.pending_blocks(), 0);
-        for k in 0..8u32 {
+        for k in 0..BLOCKS {
             j.inner.write(base + k, &filled(0xEE)).unwrap();
         }
         let mut j2 = Journal::new(j.inner, sb.journal_start, sb.journal_blocks, &BufferPool::new()).unwrap();
         assert_eq!(j2.replay(&pool), Ok(false));
-        for k in 0..8u32 {
+        for k in 0..BLOCKS {
             assert_eq!(read_raw(&mut j2.inner, base + k), filled(0xEE));
         }
     }
@@ -766,7 +768,7 @@ mod tests {
         j.write(t, &filled(0xAB)).unwrap();
 
         j.inner.ops_left = Some(1);
-        assert!(j.commit(&pool).is_err());
+        assert_eq!(j.commit(&pool), Err(FsError::FAULTYCRASH));
         assert!(!j.active && !j.poisoned);
         assert_eq!((j.tx_id, j.used, j.pending_blocks()), (1, 0, 0));
         j.inner.power_on();
@@ -781,7 +783,7 @@ mod tests {
         j.write(t, &filled(0xAB)).unwrap();
 
         j.inner.ops_left = Some(2);
-        assert!(j.commit(&pool).is_err());
+        assert_eq!(j.commit(&pool), Err(FsError::FAULTYCRASH));
         assert!(j.poisoned && !j.active);
         assert_eq!(j.begin(), Err(FsError::EROFS));
         let mut seen = [1u8; BLOCK_SIZE];
@@ -803,7 +805,7 @@ mod tests {
         commit_values(&mut j, &pool, &[(base, 1), (base + 1, 2), (base + 2, 3)]);
 
         j.inner.ops_left = Some(1);
-        assert!(j.checkpoint().is_err());
+        assert_eq!(j.checkpoint(), Err(FsError::FAULTYCRASH));
         assert!(j.poisoned);
 
         let mut dev = j.inner;
@@ -1003,7 +1005,7 @@ mod tests {
             match res {
                 Ok(_) => assert!(fs.stat_file("d").is_ok()),
                 Err(_) if poisoned => {}                       
-                Err(_) => assert!(fs.stat_file("d").is_err()),
+                Err(_) => assert_eq!(fs.stat_file("d").map(|_| ()), Err(FsError::ENOENT)),
             }
             assert_clean(&mut fs);
             if res.is_ok() { break; }

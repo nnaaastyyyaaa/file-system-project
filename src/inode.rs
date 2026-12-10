@@ -46,6 +46,11 @@ pub struct Inode{
 }
 
 impl Inode {
+    pub fn change_nlink(&mut self, delta: i32) -> crate::error::Result<()> {
+        self.nlink = self.nlink.checked_add_signed(delta).ok_or(crate::error::FsError::CORRUPT)?;
+        Ok(())
+    }
+
     pub fn empty(id: u32) -> Self {
         Inode {
             id,
@@ -135,7 +140,21 @@ pub fn inode_location (id: u32, inode_table_start: u32) -> (u32, usize){
     (block, shift_in_block as usize)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    static TEST_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_test_clock(ms: Option<u64>) {
+    TEST_CLOCK.with(|c| c.set(ms));
+}
+
 pub fn now_ms() -> u64 {
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(ms) = TEST_CLOCK.with(|c| c.get()) {
+        return ms;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -222,6 +241,28 @@ use super::*;
             buff[4] = t as u8;
             assert_eq!(Inode::decode(&buff).unwrap().inode_type, t);
         }
+    }
+
+    #[test]
+    fn change_nlink_adds_and_subtracts() {
+        let mut i = Inode::empty(5);
+        i.nlink = 2;
+        i.change_nlink(1).unwrap();
+        assert_eq!(i.nlink, 3);
+        i.change_nlink(-1).unwrap();
+        i.change_nlink(-1).unwrap();
+        assert_eq!(i.nlink, 1);
+    }
+
+    #[test]
+    fn change_nlink_out_of_range_is_corrupt_and_keeps_the_value() {
+        let mut i = Inode::empty(5);
+        i.nlink = 0;
+        assert_eq!(i.change_nlink(-1), Err(crate::error::FsError::CORRUPT));
+        assert_eq!(i.nlink, 0);
+        i.nlink = u32::MAX;
+        assert_eq!(i.change_nlink(1), Err(crate::error::FsError::CORRUPT));
+        assert_eq!(i.nlink, u32::MAX);
     }
 
     #[test]

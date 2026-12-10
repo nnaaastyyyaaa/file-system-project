@@ -2148,7 +2148,7 @@ fn unmount_with_open_file_fails_and_keeps_dirty_flag(){
     fs.create_file("a", 0o644).unwrap();
     let _fd = fs.open_fd("a", R).unwrap();
 
-    assert!(fs.unmount().is_err());
+    assert!(matches!(fs.unmount(), Err(FsError::EINVAL)));
     assert_eq!(raw_sb(name).clean_unmount, 0);
 }
 

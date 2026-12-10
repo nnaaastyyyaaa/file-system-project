@@ -171,11 +171,13 @@ fn prepare(fs: &mut Fs<FailOnce>) {
 
 #[test]
 fn every_device_error_leaves_a_consistent_or_read_only_file_system() {
-    let ops: [(&str, Op); 9] = [
+    let ops: [(&str, Op); 10] = [
         ("mkdir", |fs| fs.mkdir("/d/n", 0o755).map(|_| ())),
         ("create", |fs| fs.create_file("/d/g", 0o644).map(|_| ())),
         ("unlink", |fs| fs.unlink("/d/f")),
         ("write", |fs| fs.write("/d/f", 5 * BLOCK_SIZE as u64, &vec![9u8; 10 * BLOCK_SIZE]).map(|_| ())),
+        // Запис, що розширює файл: виділяє нові блоки (саме тут жив Bug 6).
+        ("extending write", |fs| fs.write("/d/f", 20 * BLOCK_SIZE as u64, &vec![7u8; 10 * BLOCK_SIZE]).map(|_| ())),
         ("truncate", |fs| fs.truncate("/d/f", 100)),
         ("link", |fs| fs.link("/d/f", "/e/h")),
         ("symlink", |fs| fs.symlink("/d/f", "/e/s").map(|_| ())),
@@ -194,10 +196,11 @@ fn every_device_error_leaves_a_consistent_or_read_only_file_system() {
                 if reads { fs.device.inner.arm(None, Some(k)) } else { fs.device.inner.arm(Some(k), None) }
                 let res = op(&mut fs);
                 fs.device.inner.arm(None, None);
+                let case = format!("{name}: failing {} {k}", if reads { "read" } else { "write" });
                 if res.is_ok() {
+                    assert_fsck_clean(&mut fs);
                     break;
                 }
-                let case = format!("{name}: failing {} {k}", if reads { "read" } else { "write" });
 
                 if !fs.device.poisoned {
                     assert_fsck_clean(&mut fs);
@@ -373,4 +376,38 @@ fn lookup_reads_each_directory_block_once() {
     let reads = fs.device.inner.reads;
     println!("device reads for the lookup: {reads}");
     assert!(reads <= 40, "a lookup in a 16-block directory took {reads} device reads");
+}
+
+/// Bug 6: збій 3-го запису пристрою посеред запису на 130 блоків. Раніше write
+/// повертав Ok(4093) і лишав блок, позначений зайнятим, без власника.
+#[test]
+fn failed_device_write_inside_multi_block_write_leaks_no_block() {
+    let image = TempImage::new("reg_bug6_write");
+    let mut fs = fail_once_fs(&image);
+    fs.create_file("/f", 0o644).unwrap();
+    let free_before = fs.superblock.free_blocks;
+
+    fs.device.inner.arm(Some(3), None);
+    let res = fs.write("/f", 3, &vec![9u8; 130 * BLOCK_SIZE]);
+    fs.device.inner.arm(None, None);
+
+    assert!(res.is_err(), "a device error must be reported, got {res:?}");
+    assert_fsck_clean(&mut fs);
+    fs.unlink("/f").unwrap();
+    assert_fsck_clean(&mut fs);
+    assert_eq!(fs.superblock.free_blocks, free_before, "blocks leaked");
+}
+
+#[test]
+fn failed_device_read_inside_multi_block_write_leaves_a_clean_image() {
+    let image = TempImage::new("reg_bug6_read");
+    let mut fs = fail_once_fs(&image);
+    fs.create_file("/f", 0o644).unwrap();
+
+    fs.device.inner.arm(None, Some(8));
+    let res = fs.write("/f", 3, &vec![9u8; 130 * BLOCK_SIZE]);
+    fs.device.inner.arm(None, None);
+
+    assert!(res.is_err(), "a device error must be reported, got {res:?}");
+    assert_fsck_clean(&mut fs);
 }

@@ -29,6 +29,21 @@ impl Rng {
     }
 }
 
+fn with_time_limit(limit: std::time::Duration, name: &str, body: fn()) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        body();
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(()) => handle.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(e) = handle.join() { std::panic::resume_unwind(e) }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{name} ran for more than {limit:?}"),
+    }
+}
+
 const BS: u64 = BLOCK_SIZE as u64;
 const BOUNDARIES: [u64; 4] = [0, BS, 12 * BS, (12 + 1024) * BS];
 
@@ -50,6 +65,10 @@ fn check_against_model(fs: &mut Fs<FileDevice>, model: &[u8], ctx: &str) {
 
 #[test]
 fn pp2_file_content_matches_a_byte_vector_model() {
+    with_time_limit(std::time::Duration::from_secs(120), "pp2", pp2_body);
+}
+
+fn pp2_body() {
     for seed in 1..=4u64 {
         let (_image, mut fs) = formatted_fs(&format!("pp2_{seed}"), 32 * MIB);
         fs.create_file("/f", 0o644).unwrap();
@@ -183,6 +202,8 @@ mod pp3 {
         Err(FsError),
     }
 
+    #[cfg(target_os = "linux")]
+    const ELOOP: i32 = 40;
     #[cfg(not(target_os = "linux"))]
     const ELOOP: i32 = 62;
 
@@ -208,6 +229,10 @@ mod pp3 {
 
     #[test]
     fn pp3_path_resolution_matches_the_host_file_system() {
+        super::with_time_limit(std::time::Duration::from_secs(120), "pp3", pp3_body);
+    }
+
+    fn pp3_body() {
         let base = std::env::temp_dir().join(format!("fs_pp3_{}", std::process::id()));
         let mut compared = 0;
 

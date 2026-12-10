@@ -112,6 +112,12 @@ pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &
         bytes_written += bytes_to_write;
     }
 
+    if let Some(e) = error {
+        if bytes_written == 0 || e != FsError::ENOSPC {
+            return Err(e);
+        }
+    }
+
     if bytes_written > 0 {
         inode.mtime = now_ms();
         inode.ctime = now_ms();
@@ -119,10 +125,7 @@ pub fn write_file<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &
     }
     inode_table::write(inode, device, superblock, pool)?;
 
-    match error {
-        Some(e) if bytes_written == 0 => Err(e),
-        _ => Ok(bytes_written as u64),
-    }
+    Ok(bytes_written as u64)
 }
 
 pub fn truncate_file<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &mut Superblock, inode: &mut Inode, new_size: u64) -> Result<()> {
