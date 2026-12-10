@@ -8,7 +8,7 @@ use crate::{
     inode_table,
     mem::{BufferPool, MEMORY_BUDGET, POOL_BUFFERS},
     raw_device::FileDevice,
-    test_utils::{MIB, temp_image},
+    test_utils::{MIB, snapshot, temp_image},
 };
 
 const PATHS: [&str; 10] = [
@@ -26,6 +26,10 @@ pub enum Op {
     Link(usize, usize),
     Symlink(usize, usize),
     Move(usize, usize),
+    RenameReplace(usize, usize),
+    Chmod(usize, u16),
+    Utimes(usize, u64),
+    Remount,
 }
 
 fn apply(fs: &mut Fs<FileDevice>, op: &Op) -> Result<(), String> {
@@ -51,21 +55,78 @@ fn apply(fs: &mut Fs<FileDevice>, op: &Op) -> Result<(), String> {
         Op::Symlink(t, p) => { let _ = fs.symlink(PATHS[*t], PATHS[*p]); }
         Op::Move(a, b) => {
             let (old, new) = (PATHS[*a], PATHS[*b]);
-            let dirs = real_dirs(fs)?;
-            let parent_of_new = match new.rsplit_once('/') {
-                Some(("", _)) | None => "/",
-                Some((parent, _)) => parent,
-            };
-            let into_descendant = dirs.contains(old)
-                && dirs.contains(parent_of_new)
-                && new.starts_with(&format!("{old}/"));
+            let into_descendant = moves_into_descendant(fs, old, new)?;
             let res = fs.move_file(old, new);
             if res.is_ok() && into_descendant {
                 return Err(format!("move {old} -> {new}: директорію переміщено у власного нащадка"));
             }
         }
+        Op::RenameReplace(a, b) => {
+            let (old, new) = (PATHS[*a], PATHS[*b]);
+            let into_descendant = moves_into_descendant(fs, old, new)?;
+            let dirs = real_dirs(fs)?;
+            let tracked = dirs.contains(parent_of(old)) && dirs.contains(parent_of(new));
+            let moved = if tracked { entry_id(fs, old)? } else { None };
+            let res = fs.rename_replace(old, new);
+            if res.is_ok() {
+                if into_descendant {
+                    return Err(format!("rename_replace {old} -> {new}: директорію переміщено у власного нащадка"));
+                }
+                if tracked {
+                    let now = entry_id(fs, new)?;
+                    if now != moved {
+                        return Err(format!("rename_replace {old} -> {new}: за новим іменем inode {now:?}, а не {moved:?}"));
+                    }
+                    let left = entry_id(fs, old)?;
+                    if left.is_some() && left != moved {
+                        return Err(format!("rename_replace {old} -> {new}: старе ім'я вказує на інший inode {left:?}"));
+                    }
+                }
+            }
+        }
+        Op::Chmod(p, mode) => {
+            if fs.chmod(PATHS[*p], *mode).is_ok() {
+                let got = followed(fs, PATHS[*p])?.mode;
+                if got != *mode {
+                    return Err(format!("chmod {}: mode {got:o} замість {mode:o}", PATHS[*p]));
+                }
+            }
+        }
+        Op::Utimes(p, t) => {
+            if fs.utimes(PATHS[*p], *t).is_ok() {
+                let got = followed(fs, PATHS[*p])?.mtime;
+                if got != *t {
+                    return Err(format!("utimes {}: mtime {got} замість {t}", PATHS[*p]));
+                }
+            }
+        }
+        Op::Remount => {}
     }
     Ok(())
+}
+
+fn followed(fs: &mut Fs<FileDevice>, path: &str) -> Result<crate::inode::Inode, String> {
+    let id = crate::path::resolve_full(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, path)
+        .map_err(|e| format!("resolve {path}: {e:?}"))?;
+    inode_table::read(id, &mut fs.device, &fs.superblock, &fs.pool).map_err(|e| format!("read inode {id}: {e:?}"))
+}
+
+fn parent_of(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((parent, _)) => parent,
+    }
+}
+
+fn entry_id(fs: &mut Fs<FileDevice>, path: &str) -> Result<Option<u32>, String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let entries = fs.ls(parent_of(path)).map_err(|e| format!("ls {}: {e:?}", parent_of(path)))?;
+    Ok(entries.into_iter().find(|(_, n)| n == name).map(|(id, _)| id))
+}
+
+fn moves_into_descendant(fs: &mut Fs<FileDevice>, old: &str, new: &str) -> Result<bool, String> {
+    let dirs = real_dirs(fs)?;
+    Ok(dirs.contains(old) && dirs.contains(parent_of(new)) && new.starts_with(&format!("{old}/")))
 }
 
 fn real_dirs(fs: &mut Fs<FileDevice>) -> Result<HashSet<String>, String> {
@@ -150,7 +211,17 @@ pub fn run_sequence(ops: &[Op]) -> Result<(), String> {
     check_all(&mut fs)?;
 
     for (i, op) in ops.iter().enumerate() {
-        apply(&mut fs, op).map_err(|e| format!("крок {i} {op:?}: {e}"))?;
+        if let Op::Remount = op {
+            let before = snapshot(&mut fs);
+            let device = fs.unmount().map_err(|e| format!("крок {i} unmount: {e:?}"))?;
+            fs = Fs::mount(device, BufferPool::new()).map_err(|e| format!("крок {i} mount: {e:?}"))?;
+            let after = snapshot(&mut fs);
+            if before != after {
+                return Err(format!("крок {i}: remount змінив стан\nдо:\n{before}\nпісля:\n{after}"));
+            }
+        } else {
+            apply(&mut fs, op).map_err(|e| format!("крок {i} {op:?}: {e}"))?;
+        }
         check_all(&mut fs).map_err(|e| format!("після кроку {i} {op:?}: {e}"))?;
     }
 
@@ -181,6 +252,11 @@ mod with_proptest {
             1 => (path_idx(), path_idx()).prop_map(|(a, b)| Op::Link(a, b)),
             1 => (path_idx(), path_idx()).prop_map(|(t, p)| Op::Symlink(t, p)),
             3 => (path_idx(), path_idx()).prop_map(|(a, b)| Op::Move(a, b)),
+            2 => (path_idx(), path_idx()).prop_map(|(a, b)| Op::RenameReplace(a, b)),
+            1 => (path_idx(), prop::sample::select(vec![0o000u16, 0o400, 0o644, 0o700, 0o755, 0o777]))
+                .prop_map(|(p, m)| Op::Chmod(p, m)),
+            1 => (path_idx(), 0u64..1_000_000).prop_map(|(p, t)| Op::Utimes(p, t)),
+            1 => Just(Op::Remount),
         ]
     }
 

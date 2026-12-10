@@ -1,6 +1,6 @@
 use std::{env::temp_dir, ffi::c_int, path::PathBuf, process::id, sync::OnceLock};
 
-use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, Result}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type}, inode_table, journal::{fnv_init, fnv_update}, mem::BufferPool, mkfs::mkfs, perm::R, raw_device::{Block, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
+use crate::{ alloc::alloc_inode, directory::add_entry, error::{FsError, Result}, file_system_check::fsck, fs::Fs, inode::{DIRECT_POINTERS, Inode, Type, set_test_clock}, inode_table, journal::{fnv_init, fnv_update}, mem::BufferPool, mkfs::mkfs, perm::R, raw_device::{Block, BLOCK_SIZE, FileDevice, RawDevice}, superblock::{ROOT_INODE, Superblock}};
 pub const MIB: u64 = 1024 * 1024;
 
 pub fn new_pool() -> BufferPool {
@@ -287,8 +287,8 @@ pub fn inode(id: u32) -> Inode
                     sum = fnv_update(fnv_init(), &data);
                 }
                 out.push_str(&format!(
-                    "{path} {:?} size={} nlink={} mode={:o} sum={sum:x}\n",
-                    st.inode_type, st.size, st.nlink, st.mode
+                    "{path} {:?} size={} nlink={} mode={:o} uid={} gid={} mtime={} ctime={} sum={sum:x}\n",
+                    st.inode_type, st.size, st.nlink, st.mode, st.uid, st.gid, st.mtime, st.ctime
                 ));
                 if st.inode_type == Type::Dir {
                     walk(fs, &path, out);
@@ -299,6 +299,22 @@ pub fn inode(id: u32) -> Inode
         walk(fs, "/", &mut out);
         out.push_str(&format!("free_inodes={} free_blocks={}\n", fs.superblock.free_inodes, fs.superblock.free_blocks));
         out
+    }
+
+    pub const SWEEP_PREPARE_MS: u64 = 1_000;
+    pub const SWEEP_OP_MS: u64 = 2_000;
+
+    pub struct FixedClock;
+    impl FixedClock {
+        pub fn new() -> Self {
+            set_test_clock(Some(SWEEP_PREPARE_MS));
+            FixedClock
+        }
+    }
+    impl Drop for FixedClock {
+        fn drop(&mut self) {
+            set_test_clock(None);
+        }
     }
 
     pub enum Expect<'a> {
@@ -336,11 +352,15 @@ pub fn inode(id: u32) -> Inode
         replay_crashes: usize,
         lose_unsynced: bool,
     ) -> usize {
+        let _clock = FixedClock::new();
         let make = || -> FileDevice {
+            set_test_clock(Some(SWEEP_PREPARE_MS));
             let dev = FileDevice::create(temp_image(name).to_str().unwrap(), image_size).unwrap();
             let mut fs = Fs::format_fs(dev, new_pool(), None).unwrap();
             prepare(&mut fs);
-            fs.unmount().unwrap()
+            let dev = fs.unmount().unwrap();
+            set_test_clock(Some(SWEEP_OP_MS));
+            dev
         };
 
         let device = if lose_unsynced { FaultyDevice::losing_unsynced(make()) } else { FaultyDevice::new(make()) };

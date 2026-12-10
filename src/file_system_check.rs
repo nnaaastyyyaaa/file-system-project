@@ -161,7 +161,7 @@ mod tests {
         inode::Inode,
         perm::{R, W},
         raw_device::FileDevice,
-        test_utils::{MIB, temp_image},
+        test_utils::{MIB, assert_clean, temp_image},
     };
 
     fn new_fs_sized(name: &str, size: u64) -> Fs<FileDevice> {
@@ -178,11 +178,6 @@ mod tests {
         let problems = fsck(&mut fs.device, &mut fs.superblock, &fs.pool).unwrap();
         assert_eq!(fs.pool.in_use(), 0, "fsck leaked buffers from the pool");
         problems
-    }
-
-    fn assert_clean(fs: &mut Fs<FileDevice>) {
-        let problems = run(fs);
-        assert!(problems.is_empty(), "{:?}", problems);
     }
 
     fn has(problems: &[String], needle: &str) -> bool {

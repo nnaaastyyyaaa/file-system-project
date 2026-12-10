@@ -150,6 +150,10 @@ impl Superblock{
             return Err(FsError::CORRUPT);
         }
 
+        if self.free_inodes > self.total_inodes || self.free_blocks > self.data_table_blocks {
+            return Err(FsError::CORRUPT);
+        }
+
         Ok(())
     }
 }

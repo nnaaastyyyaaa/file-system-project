@@ -1,6 +1,12 @@
 use crate::{bitmap::{BITS_PER_BLOCK, find_zero_bit, get_bit, set_bit}, error::{FsError, Result}, mem::BufferPool, raw_device::{ RawDevice}, superblock::{ Superblock}};
 
-fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u32, pool: &BufferPool, device: &mut D) -> Result<u32>{
+pub fn persist_superblock<D: RawDevice>(device: &mut D, pool: &BufferPool, superblock: &Superblock) -> Result<()> {
+    let mut buff = pool.take()?;
+    superblock.encode(&mut buff);
+    device.write(0, &buff)
+}
+
+fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u32, free: &mut u32, pool: &BufferPool, device: &mut D) -> Result<u32>{
     if bitmap_blocks == 0 { 
         return Err(FsError::EINVAL)
     };
@@ -12,9 +18,11 @@ fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u3
         device.read(bitmap_start + current_block, &mut buff)?;
         match find_zero_bit(&buff, 0){
             Some(bit) => {
+                let left = free.checked_sub(1).ok_or(FsError::CORRUPT)?;
                 set_bit(&mut buff, bit, true);
                 device.write(bitmap_start + current_block, &buff)?;
                 *cursor = current_block;
+                *free = left;
                 return Ok(current_block * BITS_PER_BLOCK as u32 + bit as u32 )
             },
             None => continue,
@@ -24,13 +32,14 @@ fn alloc_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, cursor: &mut u3
     Err(FsError::ENOSPC)
 }
 
-fn free_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, bit: u32, pool: &BufferPool, device: &mut D) -> Result<()>{
+fn free_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, bit: u32, free: &mut u32, pool: &BufferPool, device: &mut D) -> Result<()>{
     let block = bit / BITS_PER_BLOCK as u32;
     if block >= bitmap_blocks { 
         return Err(FsError::EINVAL) 
     };
 
     let shift = (bit % BITS_PER_BLOCK as u32) as usize;
+    let more = free.checked_add(1).ok_or(FsError::CORRUPT)?;
 
     let mut buff = pool.take()?;
     device.read(bitmap_start + block, &mut buff)?;
@@ -41,21 +50,15 @@ fn free_bit<D: RawDevice>(bitmap_start: u32, bitmap_blocks:u32, bit: u32, pool: 
 
     set_bit(&mut buff, shift, false);
     device.write(bitmap_start + block, &buff)?;
+    *free = more;
 
     drop(buff);
     Ok(())
 }
 
 pub fn alloc_inode<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPool, device: &mut D)-> Result<u32>{
-    let bit = alloc_bit(superblock.inode_bitmap_blocks_start, superblock.inode_bitmap_blocks, &mut superblock.inode_cursor, pool, device)?;
-    superblock.free_inodes = superblock.free_inodes.checked_sub(1).ok_or(FsError::CORRUPT)?;
-    
-    let mut buff = pool.take()?;
-    superblock.encode(&mut buff);
-
-    device.write(0, &buff)?;
-    drop(buff);
-
+    let bit = alloc_bit(superblock.inode_bitmap_blocks_start, superblock.inode_bitmap_blocks, &mut superblock.inode_cursor, &mut superblock.free_inodes, pool, device)?;
+    persist_superblock(device, pool, superblock)?;
     Ok(bit + 1)
 }
 
@@ -63,8 +66,7 @@ pub fn alloc_block<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPool,
     if superblock.free_blocks == 0 { 
         return Err(FsError::ENOSPC) 
     }
-    let bit = alloc_bit(superblock.data_bitmap_blocks_start, superblock.data_bitmap_blocks, &mut superblock.block_cursor, pool, device)?;
-    superblock.free_blocks = superblock.free_blocks.checked_sub(1).ok_or(FsError::CORRUPT)?;
+    let bit = alloc_bit(superblock.data_bitmap_blocks_start, superblock.data_bitmap_blocks, &mut superblock.block_cursor, &mut superblock.free_blocks, pool, device)?;
 
     let shift = bit + superblock.data_table_start;
     
@@ -73,11 +75,7 @@ pub fn alloc_block<D: RawDevice>(superblock: &mut Superblock, pool: &BufferPool,
     device.write_data(shift as u32, &zeroed)?;
     drop(zeroed);
 
-    let mut buff = pool.take()?;
-    superblock.encode(&mut buff);
-    device.write(0, &buff)?;
-    drop(buff);
-
+    persist_superblock(device, pool, superblock)?;
     Ok(shift)
 }
 
@@ -85,14 +83,8 @@ pub fn free_inode<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&Buf
     if bit < 1 || bit > superblock.total_inodes { 
         return Err(FsError::EINVAL) 
     };
-    free_bit(superblock.inode_bitmap_blocks_start, superblock.inode_bitmap_blocks, bit - 1, pool, device)?;
-    superblock.free_inodes += 1;
-
-    let mut buff = pool.take()?;
-    superblock.encode(&mut buff);
-    device.write(0, &buff)?;
-    drop(buff);
-    Ok(())
+    free_bit(superblock.inode_bitmap_blocks_start, superblock.inode_bitmap_blocks, bit - 1, &mut superblock.free_inodes, pool, device)?;
+    persist_superblock(device, pool, superblock)
 }
 
 pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&BufferPool, device: &mut D) -> Result<()>{
@@ -100,14 +92,8 @@ pub fn free_block<D: RawDevice>(superblock: &mut Superblock, bit: u32, pool:&Buf
         return Err(FsError::EINVAL) 
     };
 
-    free_bit(superblock.data_bitmap_blocks_start, superblock.data_bitmap_blocks, bit - superblock.data_table_start, pool, device)?;
-    superblock.free_blocks += 1;
-
-    let mut buff = pool.take()?;
-    superblock.encode(&mut buff);
-    device.write(0, &buff)?;
-    drop(buff);
-    Ok(())
+    free_bit(superblock.data_bitmap_blocks_start, superblock.data_bitmap_blocks, bit - superblock.data_table_start, &mut superblock.free_blocks, pool, device)?;
+    persist_superblock(device, pool, superblock)
 }
 
 
@@ -222,9 +208,11 @@ mod test{
         img.write(start + 1, &buf).unwrap();
 
         let mut cursor = 1;
-        let got = alloc_bit(start, 3, &mut cursor, &pool, &mut img).unwrap();
+        let mut free = 10;
+        let got = alloc_bit(start, 3, &mut cursor, &mut free, &pool, &mut img).unwrap();
         assert_eq!(got, BITS_PER_BLOCK as u32 + 3);
         assert_eq!(cursor, 1);
+        assert_eq!(free, 9, "the counter changes together with the bit");
 
         img.read(start + 1, &mut buf).unwrap();
         for bit in 0..4 { assert!(get_bit(&buf, bit), "bit {bit}"); }
@@ -243,7 +231,8 @@ mod test{
         img.write(start + 1, &[0xFFu8; BLOCK_SIZE]).unwrap();
 
         let mut cursor = 1;
-        let got = alloc_bit(start, 3, &mut cursor, &pool, &mut img).unwrap();
+        let mut free = 10;
+        let got = alloc_bit(start, 3, &mut cursor, &mut free, &pool, &mut img).unwrap();
         assert_eq!(got, 2 * BITS_PER_BLOCK as u32);
         assert_eq!(cursor, 2);
 
@@ -257,7 +246,8 @@ mod test{
         let (mut img, pool, _sb) = full_image("alloc_bit_huge_cursor", 4 * MIB);
 
         let mut cursor = u32::MAX;
-        let got = alloc_bit(200, 3, &mut cursor, &pool, &mut img).unwrap();
+        let mut free = 10;
+        let got = alloc_bit(200, 3, &mut cursor, &mut free, &pool, &mut img).unwrap();
         assert_eq!(got, 0);
         assert_eq!(cursor, 0);
     }
@@ -272,14 +262,47 @@ mod test{
         set_bit(&mut buf, 5, true);
         img.write(start + 1, &buf).unwrap();
 
-        free_bit(start, 3, bit, &pool, &mut img).unwrap();
+        let mut free = 7;
+        free_bit(start, 3, bit, &mut free, &pool, &mut img).unwrap();
+        assert_eq!(free, 8, "the counter changes together with the bit");
 
         for n in [start - 1, start, start + 1, start + 2] {
             img.read(n, &mut buf).unwrap();
             assert_eq!(buf, [0u8; BLOCK_SIZE] , "block {n}");
         }
-        assert_eq!(free_bit(start, 3, bit, &pool, &mut img), Err(FsError::CORRUPT));
-        assert_eq!(free_bit(start, 3, 3 * BITS_PER_BLOCK as u32, &pool, &mut img), Err(FsError::EINVAL));
+        assert_eq!(free_bit(start, 3, bit, &mut free, &pool, &mut img), Err(FsError::CORRUPT));
+        assert_eq!(free_bit(start, 3, 3 * BITS_PER_BLOCK as u32, &mut free, &pool, &mut img), Err(FsError::EINVAL));
+        assert_eq!(free, 8, "a failed free must not change the counter");
+    }
+
+    #[test]
+    fn alloc_bit_with_a_zero_counter_is_corrupt_and_changes_nothing() {
+        let (mut img, pool, _sb) = full_image("alloc_bit_zero_counter", 4 * MIB);
+        let start = 200;
+        let mut cursor = 0;
+        let mut free = 0;
+        assert_eq!(alloc_bit(start, 3, &mut cursor, &mut free, &pool, &mut img), Err(FsError::CORRUPT));
+        assert_eq!(free, 0);
+        let mut buf = [0u8; BLOCK_SIZE];
+        img.read(start, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; BLOCK_SIZE], "the bit must not be taken");
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn free_bit_with_a_counter_at_its_maximum_is_corrupt_and_changes_nothing() {
+        let (mut img, pool, _sb) = full_image("free_bit_max_counter", 4 * MIB);
+        let start = 200;
+        let mut buf = [0u8; BLOCK_SIZE];
+        set_bit(&mut buf, 5, true);
+        img.write(start, &buf).unwrap();
+
+        let mut free = u32::MAX;
+        assert_eq!(free_bit(start, 3, 5, &mut free, &pool, &mut img), Err(FsError::CORRUPT));
+        assert_eq!(free, u32::MAX);
+        img.read(start, &mut buf).unwrap();
+        assert!(get_bit(&buf, 5), "the bit must stay set");
+        assert_eq!(pool.in_use(), 0);
     }
 
     #[test]

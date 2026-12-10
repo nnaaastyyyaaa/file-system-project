@@ -436,31 +436,59 @@ use crate::{alloc::alloc_block, codec::get_u32, error::FsError, indirection::{fr
         assert_eq!(pool.in_use(), 0);
     }
 
-    #[test]
-    fn boundaries_works_correctly() {
-        let (mut file_device, pool, mut superblock) = full_image("boundaries_works", 4*MIB);
+    fn empty_inode(name: &str) -> (crate::raw_device::FileDevice, BufferPool, Superblock, Inode, u32) {
+        let (file_device, pool, superblock) = full_image(name, 4 * MIB);
         let mut inode = inode(2);
-
         inode.single_indirect = 0;
-        for n in 0..12{
-            inode.direct[n] = 0;
-        }
+        inode.direct = [0; 12];
+        let free = superblock.free_blocks;
+        (file_device, pool, superblock, inode, free)
+    }
 
-        let n_blocks = superblock.free_blocks;
+    #[test]
+    fn last_direct_block_takes_one_block() {
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_last_direct");
+        resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 11).unwrap();
+        assert_eq!(sb.free_blocks, free - 1);
+        assert_eq!(pool.in_use(), 0);
+    }
 
-        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 11).unwrap();
-        assert_eq!(superblock.free_blocks, n_blocks - 1);
+    #[test]
+    fn first_single_indirect_block_takes_a_pointer_block_too() {
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_first_single");
+        resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 12).unwrap();
+        assert_eq!(sb.free_blocks, free - 2);
+        assert_ne!(inode.single_indirect, 0);
+        assert_eq!(pool.in_use(), 0);
+    }
 
-        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 12).unwrap();
-        assert_eq!(superblock.free_blocks, n_blocks - 3);
+    #[test]
+    fn last_single_indirect_block_reuses_the_pointer_block() {
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_last_single");
+        resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 12).unwrap();
+        resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 1035).unwrap();
+        assert_eq!(sb.free_blocks, free - 3, "1035 is still in the single-indirect zone");
+        assert_eq!(inode.double_indirect, 0);
+        assert_eq!(pool.in_use(), 0);
+    }
 
-        resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, 1035).unwrap();
-        assert_eq!(superblock.free_blocks, n_blocks - 4);
+    #[test]
+    fn first_double_indirect_block_takes_two_pointer_blocks() {
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_first_double");
+        assert_eq!(resolve_block(&mut d, &pool, &mut sb, &mut inode, false, 1036), Ok(0), "a hole without allocation");
+        assert_eq!(sb.free_blocks, free);
+        resolve_block(&mut d, &pool, &mut sb, &mut inode, true, 1036).unwrap();
+        assert_eq!(sb.free_blocks, free - 3);
+        assert_eq!(inode.single_indirect, 0);
+        assert_ne!(inode.double_indirect, 0);
+        assert_eq!(pool.in_use(), 0);
+    }
 
-        let n = resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, false, 1036).unwrap();
-        assert_eq!(n, 0);
-        assert_eq!(resolve_block(&mut file_device, &pool, &mut superblock, &mut inode, true, MAX_BLOCKS), Err(FsError::EFBIG));
-
+    #[test]
+    fn block_past_the_maximum_is_efbig() {
+        let (mut d, pool, mut sb, mut inode, free) = empty_inode("bound_past_max");
+        assert_eq!(resolve_block(&mut d, &pool, &mut sb, &mut inode, true, MAX_BLOCKS), Err(FsError::EFBIG));
+        assert_eq!(sb.free_blocks, free);
         assert_eq!(pool.in_use(), 0);
     }
 

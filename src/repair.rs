@@ -356,7 +356,13 @@ fn reconnect_lost<D: RawDevice>(device: &mut D, sb: &mut Superblock, pool: &Buff
         }
         let mut inode = inode_table::read(id, device, sb, pool)?;
         if inode.inode_type == Type::Dir {
-            replace_in_entry(device, sb, &mut inode, pool, "..", lf)?;
+            if let Err(FsError::ENOENT) = lookup(device, sb, &mut inode, pool, ".") {
+                add_entry(device, sb, &mut inode, pool, id, ".")?;
+            }
+            match replace_in_entry(device, sb, &mut inode, pool, "..", lf) {
+                Err(FsError::ENOENT) => add_entry(device, sb, &mut inode, pool, lf, "..")?,
+                other => other?,
+            }
         }
         report.actions.push(format!("inode {id} підключено як {LOST_FOUND}/{name}"));
         changed = true;

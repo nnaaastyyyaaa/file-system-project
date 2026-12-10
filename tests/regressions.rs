@@ -167,11 +167,12 @@ fn prepare(fs: &mut Fs<FailOnce>) {
     fs.mkdir("/e", 0o755).unwrap();
     fs.create_file("/d/f", 0o644).unwrap();
     fs.write("/d/f", 0, &vec![3u8; 20 * BLOCK_SIZE]).unwrap();
+    fs.create_file("/d/v", 0o644).unwrap(); // жертва для rename_replace
 }
 
 #[test]
 fn every_device_error_leaves_a_consistent_or_read_only_file_system() {
-    let ops: [(&str, Op); 10] = [
+    let ops: [(&str, Op); 13] = [
         ("mkdir", |fs| fs.mkdir("/d/n", 0o755).map(|_| ())),
         ("create", |fs| fs.create_file("/d/g", 0o644).map(|_| ())),
         ("unlink", |fs| fs.unlink("/d/f")),
@@ -183,6 +184,9 @@ fn every_device_error_leaves_a_consistent_or_read_only_file_system() {
         ("symlink", |fs| fs.symlink("/d/f", "/e/s").map(|_| ())),
         ("move", |fs| fs.move_file("/d", "/e/d2")),
         ("rmdir", |fs| fs.rmdir("/e")),
+        ("rename_replace", |fs| fs.rename_replace("/d/f", "/d/v")),
+        ("chown", |fs| fs.chown("/d/f", 5, 5)),
+        ("utimes", |fs| fs.utimes("/d/f", 42)),
     ];
 
     let mut poisoned_cases = 0;
@@ -198,6 +202,8 @@ fn every_device_error_leaves_a_consistent_or_read_only_file_system() {
                 fs.device.inner.arm(None, None);
                 let case = format!("{name}: failing {} {k}", if reads { "read" } else { "write" });
                 if res.is_ok() {
+                    // Ok теж треба перевірити: короткий запис колись повертав Ok
+                    // і лишав блок без власника (Bug 6).
                     assert_fsck_clean(&mut fs);
                     break;
                 }
@@ -378,8 +384,6 @@ fn lookup_reads_each_directory_block_once() {
     assert!(reads <= 40, "a lookup in a 16-block directory took {reads} device reads");
 }
 
-/// Bug 6: збій 3-го запису пристрою посеред запису на 130 блоків. Раніше write
-/// повертав Ok(4093) і лишав блок, позначений зайнятим, без власника.
 #[test]
 fn failed_device_write_inside_multi_block_write_leaks_no_block() {
     let image = TempImage::new("reg_bug6_write");
@@ -410,4 +414,95 @@ fn failed_device_read_inside_multi_block_write_leaves_a_clean_image() {
 
     assert!(res.is_err(), "a device error must be reported, got {res:?}");
     assert_fsck_clean(&mut fs);
+}
+
+#[test]
+fn mount_rejects_a_free_counter_larger_than_its_total() {
+    use file_system_project::superblock::Superblock;
+    for (name, field) in [("blocks", 0usize), ("inodes", 1)] {
+        let image = TempImage::new(&format!("reg_counter_{name}"));
+        let mut fs = Fs::format_fs(FileDevice::create(image.path(), 4 * MIB).unwrap(), BufferPool::new(), None).unwrap();
+        fs.create_file("/f", 0o644).unwrap();
+        fs.write("/f", 0, b"x").unwrap();
+        let mut dev = fs.unmount().unwrap();
+
+        let mut b = [0u8; BLOCK_SIZE];
+        dev.read(0, &mut b).unwrap();
+        let mut sb = Superblock::decode(&b).unwrap();
+        if field == 0 { sb.free_blocks = u32::MAX } else { sb.free_inodes = u32::MAX }
+        sb.encode(&mut b);
+        dev.write(0, &b).unwrap();
+        drop(dev);
+
+        let res = Fs::mount(FileDevice::open(image.path()).unwrap(), BufferPool::new()).map(|_| ());
+        assert_eq!(res, Err(FsError::CORRUPT), "free_{name} = u32::MAX");
+    }
+}
+
+#[test]
+fn create_and_lookup_in_a_large_directory_read_about_one_block_per_64_entries() {
+    let image = TempImage::new("reg_large_dir_reads");
+    let inner = FileDevice::create(image.path(), 32 * MIB).unwrap();
+    let mut fs = Fs::format_fs(CountReads { inner, reads: 0 }, BufferPool::new(), Some(8192)).unwrap();
+    fs.mkdir("/d", 0o755).unwrap();
+    for i in 0..4000 {
+        fs.create_file(&format!("/d/f{i}"), 0o644).unwrap();
+    }
+    fs.sync().unwrap();
+
+    fs.device.inner.reads = 0;
+    fs.create_file("/d/new", 0o644).unwrap();
+    let create = fs.device.inner.reads;
+    fs.sync().unwrap();
+
+    fs.device.inner.reads = 0;
+    assert!(fs.stat_file("/d/f3999").is_ok());
+    let lookup = fs.device.inner.reads;
+
+    println!("device reads: create {create}, lookup {lookup}");
+    assert!(create <= 80, "create in a 63-block directory took {create} device reads");
+    assert!(lookup <= 75, "lookup in a 63-block directory took {lookup} device reads");
+}
+
+#[test]
+fn a_huge_directory_size_is_corrupt_instead_of_a_hang() {
+    use file_system_project::superblock::Superblock;
+    let image = TempImage::new("reg_huge_dir_size");
+    let mut fs = Fs::format_fs(FileDevice::create(image.path(), 8 * MIB).unwrap(), BufferPool::new(), None).unwrap();
+    fs.mkdir("/a", 0o755).unwrap();
+    let mut dev = fs.unmount().unwrap();
+    let mut b = [0u8; BLOCK_SIZE];
+    dev.read(0, &mut b).unwrap();
+    let sb = Superblock::decode(&b).unwrap();
+    dev.read(sb.inode_table_start, &mut b).unwrap();
+    b[22] = 172; // корінь — слот 0; байти 16..24 — розмір
+    dev.write(sb.inode_table_start, &b).unwrap();
+    drop(dev);
+
+    let path = image.path().to_string();
+    let (ls, create, checked, repaired) = within(Duration::from_secs(20), move || {
+        let mut fs = Fs::mount(FileDevice::open(&path).unwrap(), BufferPool::new()).unwrap();
+        let ls = fs.ls("/").map(|_| ());
+        let create = fs.create_file("/zz", 0o644).map(|_| ());
+        let checked = fsck(&mut fs.device, &mut fs.superblock, &fs.pool).map(|_| ());
+        let repaired = fs.repair().map(|_| ());
+        (ls, create, checked, repaired)
+    });
+    assert_eq!(ls, Err(FsError::CORRUPT));
+    assert_eq!(create, Err(FsError::CORRUPT));
+    println!("fsck: {checked:?}, repair: {repaired:?}");
+}
+
+#[test]
+fn read_of_a_huge_length_on_a_sparse_file_is_enomem_instead_of_an_abort() {
+    use file_system_project::fs::MAX_READ_LEN;
+    let (_image, mut fs) = formatted_fs("reg_read_huge", 4 * MIB);
+    fs.create_file("/f", 0o644).unwrap();
+    fs.truncate("/f", 1 << 40).unwrap();
+
+    assert_eq!(fs.read("/f", 0, usize::MAX / 2), Err(FsError::ENOMEM));
+    assert_eq!(fs.read("/f", 0, MAX_READ_LEN + 1), Err(FsError::ENOMEM));
+    // На межі й нижче — звичайне читання діри (нулі).
+    assert_eq!(fs.read("/f", 0, MAX_READ_LEN).unwrap().len(), MAX_READ_LEN);
+    assert_eq!(fs.read("/f", (1 << 40) - 3, 100).unwrap(), vec![0u8; 3]);
 }

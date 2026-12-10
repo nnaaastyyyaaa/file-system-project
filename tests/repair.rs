@@ -8,7 +8,7 @@ use file_system_project::{
     mem::BufferPool,
     perm::R,
     raw_device::{BLOCK_SIZE, FileDevice, RawDevice},
-    test_utils::{MIB, temp_image},
+    test_utils::{MIB, assert_clean, temp_image},
 };
 
 fn setup(name: &str) -> Fs<FileDevice> {
@@ -19,12 +19,6 @@ fn setup(name: &str) -> Fs<FileDevice> {
 
 fn problems(fs: &mut Fs<FileDevice>) -> Vec<String> {
     fsck(&mut fs.device, &mut fs.superblock, &fs.pool).unwrap()
-}
-
-fn assert_clean(fs: &mut Fs<FileDevice>) {
-    let p = problems(fs);
-    assert!(p.is_empty(), "{p:?}");
-    assert_eq!(fs.pool.in_use(), 0);
 }
 
 fn repaired(fs: &mut Fs<FileDevice>) -> file_system_project::repair::RepairReport {
@@ -317,4 +311,53 @@ fn repair_refuses_when_root_is_not_a_directory() {
     let report = fs.repair().unwrap();
     assert_eq!(report.unrepairable.len(), 1);
     assert!(!report.is_clean());
+}
+
+#[test]
+fn lost_directory_without_dot_entries_is_reconnected_and_completed() {
+    use file_system_project::{alloc::alloc_inode, inode::Inode};
+    let mut fs = setup("rep_lost_dir_no_dots");
+    let x = alloc_inode(&mut fs.superblock, &fs.pool, &mut fs.device).unwrap();
+    let mut dir = Inode::empty(x);
+    dir.inode_type = Type::Dir;
+    dir.mode = 0o700;
+    dir.nlink = 2;
+    inode_table::write(&dir, &mut fs.device, &fs.superblock, &fs.pool).unwrap();
+
+    repaired(&mut fs);
+
+    let path = format!("lost+found/#{x}");
+    let lf = id_of(&mut fs, "lost+found");
+    let entries = fs.ls(&path).unwrap();
+    assert!(entries.contains(&(x, ".".to_string())), "{entries:?}");
+    assert!(entries.contains(&(lf, "..".to_string())), "{entries:?}");
+    assert_eq!(fs.stat_file(&path).unwrap().nlink, 2);
+}
+
+#[test]
+fn orphan_list_pointing_to_itself_is_survived_by_mount_and_fixed_by_repair() {
+    use file_system_project::perm::R;
+    let name = "rep_orphan_self";
+    let image = temp_image(name);
+    let mut fs = Fs::format_fs(FileDevice::create(image.to_str().unwrap(), 4 * MIB).unwrap(), BufferPool::new(), None).unwrap();
+    data_file(&mut fs, "a", 20, 1);
+    data_file(&mut fs, "b", 20, 2);
+    let a = id_of(&mut fs, "a");
+    let b = id_of(&mut fs, "b");
+    let _fa = fs.open_fd("a", R).unwrap();
+    let _fb = fs.open_fd("b", R).unwrap();
+    fs.unlink("a").unwrap();
+    fs.unlink("b").unwrap();
+    assert_eq!(fs.superblock.orphan_head, b);
+
+    let mut inode = inode_table::read(b, &mut fs.device, &fs.superblock, &fs.pool).unwrap();
+    inode.orphan_next = b;
+    inode_table::write(&inode, &mut fs.device, &fs.superblock, &fs.pool).unwrap();
+    fs.sync().unwrap();
+    drop(fs); // збій: без unmount
+
+    let mut fs = Fs::mount(FileDevice::open(image.to_str().unwrap()).unwrap(), BufferPool::new()).unwrap();
+    let before = problems(&mut fs);
+    println!("inode a = {a}, fsck after mount: {before:?}");
+    repaired(&mut fs);
 }

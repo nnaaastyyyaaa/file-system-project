@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
-use crate::{ alloc::{alloc_inode, free_inode}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, Result}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPool,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
+use crate::{ alloc::{alloc_inode, free_inode, persist_superblock}, directory::{self, add_entry, lookup, remove_entry, replace_in_entry}, error::{FsError, Result}, file_io::{read_file, truncate_file, write_file},indirection::last_allocated_block, inode::{Inode, Type, now_ms}, inode_table, journal::Journal, mem::BufferPool,  mkfs::mkfs, path::{resolve_full, resolve_parent}, perm::{CurrentUser, R, ROOT_USER, W, X, check_access}, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{ROOT_INODE, Superblock},};
 
 pub const MAX_OPEN_FILES: usize = 64;
 pub const APPEND: u16 = 8;
 const TRUNC_CHUNK_BLOCKS: u64 = 64;
 const WRITE_CHUNK_BLOCKS: usize = 64;
+pub const MAX_READ_LEN: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Copy, Clone)]
 pub struct OpenedFile {
@@ -29,11 +30,7 @@ impl<D: RawDevice> Fs<D> {
         let mut superblock = mkfs(&pool, &mut device, inode_count)?;
         let mut journal = Journal::new(device, superblock.journal_start, superblock.journal_blocks, &pool)?;
         superblock.clean_unmount = 0;
-        {
-            let mut buff = pool.take()?;
-            superblock.encode(&mut buff);
-            journal.write(0, &buff)?;
-        }
+        persist_superblock(&mut journal, &pool, &superblock)?;
         journal.sync()?;
         Ok(Self {
             device: journal,
@@ -70,11 +67,7 @@ impl<D: RawDevice> Fs<D> {
         };
 
         superblock.clean_unmount = 0;
-        {
-            let mut buff = pool.take()?;
-            superblock.encode(&mut buff);
-            journal.write(0, &buff)?;
-        }
+        persist_superblock(&mut journal, &pool, &superblock)?;
         journal.sync()?;
 
         let mut fs = Self {
@@ -102,11 +95,7 @@ impl<D: RawDevice> Fs<D> {
         }
 
         self.superblock.clean_unmount = 1;
-        {
-            let mut buff = self.pool.take()?;
-            self.superblock.encode(&mut buff);
-            self.device.write(0, &buff)?;
-        }
+        persist_superblock(&mut self.device, &self.pool, &self.superblock)?;
         self.device.sync()?;
         Ok(self.device.inner)
     }
@@ -151,9 +140,7 @@ impl<D: RawDevice> Fs<D> {
     }
 
     fn write_superblock(&mut self) -> Result<()> {
-        let mut buff = self.pool.take()?;
-        self.superblock.encode(&mut buff);
-        self.device.write(0, &buff)
+        persist_superblock(&mut self.device, &self.pool, &self.superblock)
     }
 
 
@@ -469,12 +456,15 @@ impl<D: RawDevice> Fs<D> {
         offset.checked_add(length as u64).ok_or(FsError::EFBIG)?;
 
         let available = inode.size.saturating_sub(offset);
-        let n = (length as u64).min(available) as usize;
+        let n = (length as u64).min(available);
         if n == 0 {
             return Ok(Vec::new());
         }
+        if n > MAX_READ_LEN as u64 {
+            return Err(FsError::ENOMEM);
+        }
 
-        let mut out = vec![0u8; n];
+        let mut out = vec![0u8; n as usize];
         let read = read_file(&mut self.device, &self.pool, &mut self.superblock, &mut inode, offset, &mut out)?;
         out.truncate(read as usize);
         Ok(out)
@@ -748,7 +738,6 @@ impl<D: RawDevice> Fs<D> {
             let (old_name, old_parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, old_path)?;
             let (new_name, new_parent_id) = resolve_parent(&mut fs.device, &fs.pool, &mut fs.superblock, fs.cwd, &fs.current_user, new_path)?;
             let same_parent = old_parent_id == new_parent_id;
-
             let mut parents: HashMap<u32, Inode> = HashMap::new();
             for id in [old_parent_id, new_parent_id] {
                 if !parents.contains_key(&id) {
@@ -847,7 +836,6 @@ impl<D: RawDevice> Fs<D> {
             for &(id, delta) in &nlink_changes {
                 parent_mut(&mut parents, id)?.change_nlink(delta)?;
             }
-            // Кожну змінену теку записуємо один раз.
             let mut written: Vec<u32> = Vec::new();
             for &(id, _) in &nlink_changes {
                 if !written.contains(&id) {

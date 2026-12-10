@@ -1,10 +1,10 @@
 use file_system_project::{
     directory::{list, lookup}, dirent::ENTRY_SIZE, error::{FsError, Result},
-    file_system_check::fsck, fs::{Fs, MAX_OPEN_FILES, OpenedFile}, file_io::read_file, inode::Type, inode_table,
+    fs::{Fs, MAX_OPEN_FILES, OpenedFile}, file_io::read_file, inode::Type, inode_table,
     journal::{Journal, image_block}, mem::BufferPool,
     perm::{CurrentUser, R, ROOT_USER, W, X}, raw_device::{Block, BLOCK_SIZE, FileDevice, RawDevice},
     superblock::{ROOT_INODE, Superblock},
-    test_utils::{MIB, mk_node_tree, temp_image}
+    test_utils::{MIB, assert_clean, mk_node_tree, temp_image}
 };
 
 const USER: CurrentUser = CurrentUser { uid: 1000, gid: 1000 };
@@ -27,12 +27,6 @@ fn setup(name: &str) -> Fs<FileDevice> {
 
 fn counters<D: RawDevice>(fs: &Fs<D>) -> (u32, u32) {
     (fs.superblock.free_inodes, fs.superblock.free_blocks)
-}
-
-fn assert_clean(fs: &mut Fs<FileDevice>) {
-    let problems = fsck(&mut fs.device, &mut fs.superblock, &fs.pool).unwrap();
-    assert!(problems.is_empty(), "{:?}", problems);
-    assert_eq!(fs.pool.in_use(), 0);
 }
 
 fn remount(name: &str) -> Result<Fs<FileDevice>> {
@@ -2262,31 +2256,46 @@ fn mount_uses_superblock_written_by_replay(){
     assert_eq!(fs.superblock.free_blocks, sb.free_blocks - 5);
 }
 
-#[test]
-fn big_truncate_and_unlink_use_several_transactions() {
-    let mut fs = setup_with("big_split", 64 * MIB, None);
+/// Файл /big на 12 + 1024 + 2·1024 + 5 блоків (до double-indirect зони), відкритий
+/// дескриптором. Повертає ФС, дескриптор і лічильники порожньої ФС.
+fn big_open_file(name: &str) -> (Fs<FileDevice>, usize, (u32, u32)) {
+    let mut fs = setup_with(name, 64 * MIB, None);
     let before = counters(&fs);
-
     fs.create_file("big", 0o644).unwrap();
     let fd = fs.open_fd("big", R | W).unwrap();
-    let mut left = 12 + 1024 + 2 * 1024 + 5;    
+    let mut left = 12 + 1024 + 2 * 1024 + 5;
     while left > 0 {
         let n = left.min(256);
         fs.write_fd(fd, &vec![1u8; n * BLOCK_SIZE]).unwrap();
         left -= n;
     }
     assert_clean(&mut fs);
+    (fs, fd, before)
+}
 
+#[test]
+fn truncate_of_a_big_file_into_the_double_indirect_zone_keeps_the_size_and_a_clean_image() {
+    let (mut fs, _fd, _) = big_open_file("big_truncate_mid");
     let mid = ((12 + 1024 + 700) * BLOCK_SIZE + 123) as u64;
     fs.truncate("big", mid).unwrap();
     assert_eq!(fs.stat_file("big").unwrap().size, mid);
     assert_clean(&mut fs);
+}
 
+#[test]
+fn truncate_of_a_big_file_to_zero_uses_several_transactions_and_frees_every_block() {
+    let (mut fs, _fd, before) = big_open_file("big_truncate_zero");
     let tx0 = fs.device.tx_id;
     fs.truncate("big", 0).unwrap();
     assert!(fs.device.tx_id - tx0 >= 2, "очікували кілька транзакцій");
-    assert_eq!(counters(&fs), (before.0 - 1, before.1));
+    assert_eq!(counters(&fs), (before.0 - 1, before.1), "лишається лише inode");
+    assert_clean(&mut fs);
+}
 
+#[test]
+fn unlink_of_a_big_file_truncated_to_zero_returns_every_counter() {
+    let (mut fs, fd, before) = big_open_file("big_truncate_unlink");
+    fs.truncate("big", 0).unwrap();
     fs.close_fd(fd).unwrap();
     fs.unlink("big").unwrap();
     assert_eq!(counters(&fs), before);
@@ -2904,9 +2913,10 @@ fn max_file_size_is_about_4_tib_and_one_byte_more_is_efbig() {
     assert_clean(&mut fs);
 }
 
-#[test]
-fn orphan_list_is_lifo_and_removal_works_from_head_middle_and_tail() {
-    let mut fs = setup("orphan_order");
+/// Три відкриті й видалені файли a, b, c: у списку orphan вони стоять у порядку c → b → a.
+/// Повертає ФС, дескриптори і id у порядку a, b, c.
+fn three_orphans(name: &str) -> (Fs<FileDevice>, Vec<usize>, Vec<u32>) {
+    let mut fs = setup(name);
     let mut fds = Vec::new();
     let mut ids = Vec::new();
     for name in ["a", "b", "c"] {
@@ -2917,21 +2927,58 @@ fn orphan_list_is_lifo_and_removal_works_from_head_middle_and_tail() {
     for name in ["a", "b", "c"] {
         fs.unlink(name).unwrap();
     }
+    (fs, fds, ids)
+}
 
-    assert_eq!(fs.superblock.orphan_head, ids[2]);
-    assert_eq!(inode_table::read(ids[2], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, ids[1]);
-    assert_eq!(inode_table::read(ids[1], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, ids[0]);
-    assert_eq!(inode_table::read(ids[0], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, 0);
+/// Inode списку orphan від голови до кінця.
+fn orphan_chain(fs: &mut Fs<FileDevice>) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut cur = fs.superblock.orphan_head;
+    while cur != 0 && chain.len() < 10 {
+        chain.push(cur);
+        cur = inode_table::read(cur, &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next;
+    }
+    chain
+}
+
+#[test]
+fn orphan_list_is_lifo() {
+    let (mut fs, _fds, ids) = three_orphans("orphan_lifo");
+    assert_eq!(orphan_chain(&mut fs), vec![ids[2], ids[1], ids[0]]);
     assert_clean(&mut fs);
+}
 
+#[test]
+fn closing_the_middle_orphan_links_head_to_tail() {
+    let (mut fs, fds, ids) = three_orphans("orphan_close_middle");
     fs.close_fd(fds[1]).unwrap();
+    assert_eq!(orphan_chain(&mut fs), vec![ids[2], ids[0]]);
     assert_clean(&mut fs);
+}
 
+#[test]
+fn closing_the_tail_orphan_ends_the_list_at_the_middle() {
+    let (mut fs, fds, ids) = three_orphans("orphan_close_tail");
     fs.close_fd(fds[0]).unwrap();
-    assert_eq!(inode_table::read(ids[2], &mut fs.device, &fs.superblock, &fs.pool).unwrap().orphan_next, 0);
+    assert_eq!(orphan_chain(&mut fs), vec![ids[2], ids[1]]);
     assert_clean(&mut fs);
+}
 
+#[test]
+fn closing_the_head_orphan_moves_the_head() {
+    let (mut fs, fds, ids) = three_orphans("orphan_close_head");
     fs.close_fd(fds[2]).unwrap();
+    assert_eq!(fs.superblock.orphan_head, ids[1]);
+    assert_eq!(orphan_chain(&mut fs), vec![ids[1], ids[0]]);
+    assert_clean(&mut fs);
+}
+
+#[test]
+fn closing_every_orphan_empties_the_list() {
+    let (mut fs, fds, _ids) = three_orphans("orphan_close_all");
+    for fd in [fds[1], fds[0], fds[2]] {
+        fs.close_fd(fd).unwrap();
+    }
     assert_eq!(fs.superblock.orphan_head, 0);
     assert_clean(&mut fs);
 }

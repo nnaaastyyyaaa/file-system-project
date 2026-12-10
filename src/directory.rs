@@ -1,4 +1,4 @@
-use crate::{dirent::{ENTRY_SIZE, decode_entry, encode_entry}, error::{FsError, Result}, file_io::{read_file, write_file}, inode::Inode, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{Superblock}};
+use crate::{codec::get_u32, dirent::{ENTRY_SIZE, decode_entry, encode_entry}, indirection::SINGLE_INDIRECT_END, inode::DIRECT_POINTERS, error::{FsError, Result}, file_io::{read_file, write_file}, inode::Inode, mem::BufferPool, raw_device::{BLOCK_SIZE, RawDevice}, superblock::{Superblock}};
 
 fn scan_entries<D: RawDevice>(
     device: &mut D,
@@ -10,14 +10,48 @@ fn scan_entries<D: RawDevice>(
     if !inode.size.is_multiple_of(ENTRY_SIZE as u64) {
         return Err(FsError::CORRUPT);
     }
+
+    if inode.size > superblock.data_table_blocks as u64 * BLOCK_SIZE as u64 {
+        return Err(FsError::CORRUPT);
+    }
+
+    let mut single = None;
+
     let mut start = 0u64;
     while start < inode.size {
         let len = (inode.size - start).min(BLOCK_SIZE as u64) as usize;
+        let n = start / BLOCK_SIZE as u64;
         let mut buff = pool.take()?;
-        let read = read_file(device, pool, superblock, inode, start, &mut buff[..len])?;
-        if read != len as u64 {
-            return Err(FsError::CORRUPT);
+
+        let mapped = if n < DIRECT_POINTERS as u64 {
+            Some(inode.direct[n as usize])
+        } else if n < SINGLE_INDIRECT_END as u64 {
+            if inode.single_indirect == 0 {
+                Some(0)
+            } else {
+                if single.is_none() {
+                    let mut pointers = pool.take()?;
+                    device.read(inode.single_indirect, &mut pointers)?;
+                    single = Some(pointers);
+                }
+                let pointers = single.as_ref().ok_or(FsError::CORRUPT)?;
+                Some(get_u32(&pointers[..], (n as usize - DIRECT_POINTERS) * 4))
+            }
+        } else {
+            None
+        };
+
+        match mapped {
+            Some(0) => buff[..len].fill(0),
+            Some(block) => device.read(block, &mut buff)?,
+            None => {
+                let read = read_file(device, pool, superblock, inode, start, &mut buff[..len])?;
+                if read != len as u64 {
+                    return Err(FsError::CORRUPT);
+                }
+            }
         }
+
         for (i, entry) in buff[..len].chunks_exact(ENTRY_SIZE).enumerate() {
             let pos = start + (i * ENTRY_SIZE) as u64;
             if visit(pos, decode_entry(entry)?) {
